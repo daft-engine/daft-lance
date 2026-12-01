@@ -93,24 +93,29 @@ def test_update_columns_sql_transform_with_where(tmp_path: Path) -> None:
     daft.from_pydict(
         {"id": list(range(6)), "value": [value * 10 for value in range(6)], "score": list(range(6))}
     ).write_lance(path, max_rows_per_file=2)
+    lance.dataset(path).create_scalar_index("id", "ZONEMAP")
+    lance.write_dataset(pa.table({"id": [6, 7], "value": [60, 70], "score": [6, 7]}), path, mode="append")
     before_version = lance.dataset(path).version
     before_files = _fragment_files(path)
 
     result = daft_lance.update_columns(
         path,
         transform={"value": "value + 100", "score": "score * 2"},
-        where="id >= 2 AND id < 4",
+        where="id = 2 OR id = 6",
         max_concurrency=2,
     )
 
     assert result == daft_lance.UpdateColumnsResult(version=before_version + 1, rows_updated=2)
     assert lance.dataset(path).to_table().sort_by("id").to_pydict() == {
-        "id": list(range(6)),
-        "value": [0, 10, 120, 130, 40, 50],
-        "score": [0, 1, 4, 6, 4, 5],
+        "id": list(range(8)),
+        "value": [0, 10, 120, 30, 40, 50, 160, 70],
+        "score": [0, 1, 4, 3, 4, 5, 12, 7],
     }
     after_files = _fragment_files(path)
-    assert {fragment_id for fragment_id in before_files if before_files[fragment_id] != after_files[fragment_id]} == {1}
+    assert {fragment_id for fragment_id in before_files if before_files[fragment_id] != after_files[fragment_id]} == {
+        1,
+        3,
+    }
 
 
 def test_update_columns_callable_receives_only_filtered_rows(tmp_path: Path) -> None:
@@ -155,6 +160,7 @@ def test_update_columns_batch_udf_infers_columns(tmp_path: Path) -> None:
 def test_update_columns_no_matches_is_noop(tmp_path: Path) -> None:
     path = str(tmp_path / "transform-noop.lance")
     daft.from_pydict({"id": [1, 2], "value": [10, 20]}).write_lance(path, max_rows_per_file=1)
+    lance.dataset(path).create_scalar_index("id", "ZONEMAP")
     version = lance.dataset(path).version
 
     result = daft_lance.update_columns(path, transform={"value": "value + 1"}, where="id > 100")
