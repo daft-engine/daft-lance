@@ -8,8 +8,16 @@ readme = "README.md"
 dependencies = [
   "lance-namespace>=0.11.1",
   "lance-namespace-urllib3-client>=0.11.1",
-  "pylance>=12.0.0"
+  "pylance>=16.0.0b6"
 ]
+
+[tool.uv.sources]
+pylance = { index = "lance-preview" }
+
+[[tool.uv.index]]
+name = "lance-preview"
+url = "https://pypi.fury.io/lance-format/"
+explicit = true
 
 [dependency-groups]
 dev = [
