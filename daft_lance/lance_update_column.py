@@ -14,6 +14,8 @@ from daft.runners import get_or_create_runner
 from daft.udf import method
 from daft_lance._metadata import _is_lance_blob
 
+from .fragment_pruning import candidate_fragment_ids
+
 if TYPE_CHECKING:
     from daft_lance.namespace import DatasetOpenContext
 
@@ -591,7 +593,7 @@ def update_columns_with_transform(
         batch_size=batch_size,
         max_concurrency=max_concurrency,
     )
-    fragment_ids = [fragment.fragment_id for fragment in lance_ds.get_fragments()]
+    fragment_ids = candidate_fragment_ids(lance_ds, resolved_where)
     if not fragment_ids:
         return UpdateColumnsResult(version=lance_ds.version, rows_updated=0)
 

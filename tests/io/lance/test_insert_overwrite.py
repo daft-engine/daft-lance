@@ -12,8 +12,8 @@ import pytest
 import daft
 import daft_lance
 from daft.recordbatch import MicroPartition
+from daft_lance.fragment_pruning import candidate_fragment_ids
 from daft_lance.lance_data_sink import LanceDataSink
-from daft_lance.lance_insert_overwrite import _SCALAR_INDEX_PLAN_MARKER, _candidate_fragment_ids
 
 
 def _seed(uri: str) -> None:
@@ -76,7 +76,9 @@ def test_rerunning_the_same_overwrite_is_idempotent(tmp_path: Path) -> None:
 def test_predicate_matching_nothing_only_appends(tmp_path: Path) -> None:
     uri = str(tmp_path / "tbl")
     _seed(uri)
+    lance.dataset(uri).create_scalar_index("dt", "ZONEMAP")
     before = lance.dataset(uri).version
+    assert candidate_fragment_ids(lance.dataset(uri), "dt = 'd9'") == []
 
     _overwrite(uri, ["d9"], [42], "dt = 'd9'")
 
@@ -180,20 +182,15 @@ def test_pruning_uses_a_scalar_index_when_one_covers_the_predicate(tmp_path: Pat
     _seed(uri)
     dataset = lance.dataset(uri)
 
-    # No index: every fragment has to be visited, and the planner says so.
-    assert _candidate_fragment_ids(dataset, "id = 4") is None
+    assert candidate_fragment_ids(dataset, "id = 4") == [0, 1, 2]
 
-    dataset.create_scalar_index("id", "BTREE")
-    dataset = lance.dataset(uri)
+    dataset.create_scalar_index("id", "ZONEMAP")
 
-    # Pinned plan-node name: pruning silently stops working if Lance renames it.
-    plan = dataset.scanner(columns=[], filter="id = 4", with_row_address=True).explain_plan(True)
-    assert _SCALAR_INDEX_PLAN_MARKER in plan
-
-    # id 4 lives only in the second seeded fragment.
-    assert _candidate_fragment_ids(dataset, "id = 4") == {1}
-    assert _candidate_fragment_ids(dataset, "id > 2") == {1, 2}
-    assert _candidate_fragment_ids(dataset, "id = 999") == set()
+    assert candidate_fragment_ids(dataset, "id = 4") == [1]
+    assert candidate_fragment_ids(dataset, "id > 2") == [1, 2]
+    assert candidate_fragment_ids(dataset, "id = 999") == []
+    assert candidate_fragment_ids(dataset, "id IN (4, 5)") == [1, 2]
+    assert candidate_fragment_ids(dataset, "id = 4 AND now() IS NOT NULL") == [0, 1, 2]
 
 
 def test_overwrite_through_a_scalar_index_on_the_predicate_column(tmp_path: Path) -> None:
@@ -202,7 +199,7 @@ def test_overwrite_through_a_scalar_index_on_the_predicate_column(tmp_path: Path
     daft_lance.write_lance(
         daft.from_pydict({"day": [1, 1, 2, 2, 3], "id": [1, 2, 3, 4, 5]}), uri, mode="create", max_rows_per_file=2
     ).collect()
-    lance.dataset(uri).create_scalar_index("day", "BTREE")
+    lance.dataset(uri).create_scalar_index("day", "ZONEMAP")
 
     def rows() -> list[tuple[int, int]]:
         table = lance.dataset(uri).to_table().to_pydict()
@@ -216,13 +213,13 @@ def test_overwrite_through_a_scalar_index_on_the_predicate_column(tmp_path: Path
             overwrite_where="day = 2",
         ).collect()
 
-    assert _candidate_fragment_ids(lance.dataset(uri), "day = 2") is not None, "expected the pruning path"
+    assert candidate_fragment_ids(lance.dataset(uri), "day = 2") == [1]
     overwrite(100)
     assert rows() == [(1, 1), (1, 2), (2, 100), (3, 5)]
 
     # The index does not cover the fragment the first overwrite appended, so this
     # run only replaces its row if pruning still finds that fragment.
-    assert _candidate_fragment_ids(lance.dataset(uri), "day = 2") is not None, "expected the pruning path"
+    assert candidate_fragment_ids(lance.dataset(uri), "day = 2") == [3]
     overwrite(200)
     assert rows() == [(1, 1), (1, 2), (2, 200), (3, 5)]
 

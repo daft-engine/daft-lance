@@ -67,20 +67,21 @@ def test_reconstructs_dataset_and_reads_fragments(
         )
     )
 
-    # Build equivalent direct scan and compute expected batch count
+    # The direct scanner can coalesce batches across fragment boundaries.
     direct_scanner = ds_direct.scanner(
         fragments=[ds_direct.get_fragment(fid) for fid in frag_ids],
         columns=required_columns,
         filter=arrow_filter,
         limit=push_limit,
     )
-    direct_batches = list(direct_scanner.to_batches())
-    assert len(out_batches) == len(direct_batches)
-
-    for out_py_rb, direct_rb in zip(out_batches, direct_batches):
-        # Convert factory output (PyRecordBatch) into Daft's RecordBatch wrapper before comparing
-        out_rb = RecordBatch._from_pyrecordbatch(out_py_rb)
-        assert out_rb.to_pydict() == direct_rb.to_pydict()
+    expected = direct_scanner.to_table()
+    actual: dict[str, list[Any]] = {name: [] for name in expected.column_names}
+    for batch in out_batches:
+        columns = RecordBatch._from_pyrecordbatch(batch).to_pydict()
+        assert list(columns) == expected.column_names
+        for name, values in columns.items():
+            actual[name].extend(values)
+    assert actual == expected.to_pydict()
 
 
 def test_raises_when_no_fragments(tmp_path_factory):

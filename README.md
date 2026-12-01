@@ -6,13 +6,31 @@ Lance integration for [Daft](https://github.com/Eventual-Inc/Daft).
 
 ```
 # Install just the daft-lance extension
-pip install daft-lance
+pip install --extra-index-url https://pypi.fury.io/lance-format daft-lance
 
 # Install daft with the daft-lance extension
-pip install 'daft[lance]'
+pip install --extra-index-url https://pypi.fury.io/lance-format 'daft[lance]'
 ```
 
+Lance's preview index supplies the `pylance>=16.0.0b6` dependency used for
+native fragment pruning.
+
 ## Usage
+
+### Fragment Pruning
+
+`read_lance`, conditional `insert_overwrite`, and `update_columns` with a
+transform and a `where` predicate can skip fragments that Lance rules out using
+ZoneMap or BloomFilter metadata. Workers apply the predicate to the remaining
+fragments, including any fragments the index does not cover.
+
+For reads, fragment pruning uses predicates Daft pushes into Lance. To enable
+strict filter pushdown when planning a read, use
+`daft.context.planning_config_ctx(enable_strict_filter_pushdown=True)`.
+
+For conditional overwrite, a table with only a BTREE index can schedule more
+delete tasks than before. The driver now uses fragment metadata and no longer
+scans matching row addresses to plan those tasks.
 
 ### Compaction
 

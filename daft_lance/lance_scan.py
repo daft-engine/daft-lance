@@ -344,7 +344,6 @@ class LanceScanOperator(ScanOperator, SupportsPushdownFilters):
         self, pushdowns: PyPushdowns, required_columns: list[str] | None, nearest_option: dict[str, Any] | None = None
     ) -> Iterator[ScanTask]:
         """Create regular scan tasks without count pushdown."""
-        fragments = self._ds.get_fragments()
         pushed_expr = self._combine_filters_to_arrow()
 
         def _python_factory_func_scan_task(
@@ -379,47 +378,31 @@ class LanceScanOperator(ScanOperator, SupportsPushdownFilters):
             yield _python_factory_func_scan_task(fragment_ids=None, num_rows=None, size_bytes=None)
             return
 
-        if self._fragment_group_size is None or self._fragment_group_size <= 1:
-            # default behavior: one fragment per task
-            for fragment in fragments:
-                num_rows = fragment.count_rows(pushed_expr)
-                if num_rows == 0:
+        group_size = max(1, self._fragment_group_size or 1)
+        fragment_ids: list[int] = []
+        group_rows = 0
+        group_bytes = 0
+        for fragment in self._ds.get_fragments(filter=pushed_expr):
+            if pushed_expr is None:
+                rows = fragment.count_rows()
+                if rows == 0:
                     continue
+                group_rows += rows
 
+            fragment_ids.append(fragment.fragment_id)
+            group_bytes += self._estimate_size_bytes(fragment)
+            if len(fragment_ids) == group_size:
                 yield _python_factory_func_scan_task(
-                    [fragment.fragment_id],
-                    num_rows=num_rows,
-                    size_bytes=self._estimate_size_bytes(fragment),
+                    fragment_ids, num_rows=group_rows if pushed_expr is None else None, size_bytes=group_bytes
                 )
-        else:
-            # Group fragments
-            fragment_groups = []
-            current_group = []
+                fragment_ids = []
+                group_rows = 0
+                group_bytes = 0
 
-            group_num_rows = 0
-            group_size_bytes = 0
-            for fragment in fragments:
-                num_rows = fragment.count_rows(pushed_expr)
-                if num_rows == 0:
-                    continue
-
-                current_group.append(fragment)
-                group_num_rows += num_rows
-                group_size_bytes += self._estimate_size_bytes(fragment)
-                if len(current_group) >= self._fragment_group_size:
-                    fragment_groups.append((current_group, group_num_rows, group_size_bytes))
-                    current_group = []
-                    group_num_rows = 0
-                    group_size_bytes = 0
-
-            # Add the last group if it has any fragments
-            if current_group:
-                fragment_groups.append((current_group, group_num_rows, group_size_bytes))
-
-            # Create scan tasks for each fragment group
-            for fragment_group, num_rows, size_bytes in fragment_groups:
-                fragment_ids = [fragment.fragment_id for fragment in fragment_group]
-                yield _python_factory_func_scan_task(fragment_ids, num_rows=num_rows, size_bytes=size_bytes)
+        if fragment_ids:
+            yield _python_factory_func_scan_task(
+                fragment_ids, num_rows=group_rows if pushed_expr is None else None, size_bytes=group_bytes
+            )
 
     def _combine_filters_to_arrow(self) -> pa.compute.Expression | None:
         return combine_filters_to_arrow(self._pushed_filters)
