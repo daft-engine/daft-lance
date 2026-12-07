@@ -78,6 +78,7 @@ def compact_files_internal(
     df = df.select(WrappedRunner(open_context)(df["task"]).alias("rewrite"))
     results = df.to_pandas()
 
+    open_context.validate_for_commit()
     metrics = Compaction.commit(lance_ds, results["rewrite"].to_list())
     logger.info("Compaction completed successfully. Metrics: %s", metrics)
     return metrics

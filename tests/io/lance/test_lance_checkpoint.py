@@ -43,7 +43,8 @@ def _schema() -> Schema:
 
 def _existing_dataset(version: int = 1):
     """Fake Lance dataset object with just the methods LanceDataSink calls."""
-    return SimpleNamespace(
+    dataset = SimpleNamespace(
+        _ds=SimpleNamespace(serialized_manifest=lambda: b"\x62\x08test.txn"),
         schema=_schema().to_pyarrow_schema(),
         version=version,
         latest_version=version,
@@ -52,6 +53,8 @@ def _existing_dataset(version: int = 1):
         ),
         get_transactions=Mock(return_value=[]),
     )
+    dataset.checkout_version = Mock(return_value=dataset)
+    return dataset
 
 
 def _checkpoint_file(write_results: list[WriteResult[list[object]]]):

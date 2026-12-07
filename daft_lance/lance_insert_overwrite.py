@@ -146,6 +146,7 @@ def apply_insert_overwrite(
     open_context: DatasetOpenContext,
     predicate: str,
     new_fragments: list[FragmentMetadata],
+    driver_dataset: lance.LanceDataset | None = None,
 ) -> lance.LanceDataset | None:
     """Delete the rows matching ``predicate`` and add ``new_fragments`` in one commit.
 
@@ -156,7 +157,7 @@ def apply_insert_overwrite(
     Returns the committed dataset, or None when there was nothing to do (no
     matching rows and no new data), in which case no version is created.
     """
-    pinned = open_context.open_pinned()
+    pinned = driver_dataset if driver_dataset is not None else open_context.open_pinned()
     candidates = _candidate_fragment_ids(pinned, predicate)
     if candidates is None:
         fragment_ids = [fragment.fragment_id for fragment in pinned.get_fragments()]
@@ -178,8 +179,9 @@ def apply_insert_overwrite(
         # dropped from the fragments that survive.
         fields_modified=[],
     )
+    open_context.validate_for_commit()
     return lance.LanceDataset.commit(
-        open_context.uri,
+        pinned,
         operation,
         read_version=open_context.version,
         storage_options=open_context.storage_options,

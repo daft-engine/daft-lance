@@ -4,8 +4,9 @@ import logging
 import pathlib
 import uuid
 import warnings
+from dataclasses import dataclass
 from itertools import chain
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import lance
 from lance.fragment import FragmentMetadata
@@ -27,11 +28,18 @@ from daft_lance._blob import (
     resolve_storage_version,
 )
 from daft_lance.namespace import (
+    DatasetOpenContext,
     ResolvedNamespaceTable,
+    branch_root_uri,
+    checkout_branch,
+    dataset_branch,
     get_namespace_commit_kwargs,
     get_namespace_kwargs,
     get_write_fragments_kwargs,
     merge_storage_options,
+    normalize_dataset_uri,
+    open_resolved_dataset,
+    possible_branch_roots,
     resolve_namespace_table,
     validate_uri_or_namespace,
 )
@@ -53,6 +61,11 @@ logger = logging.getLogger(__name__)
 # mode fails silently (see resolve_storage_version, which would skip the
 # storage-version compatibility check entirely).
 LancePhysicalWriteMode = Literal["create", "append", "overwrite"]
+
+
+@dataclass
+class _CheckpointWriteResult(WriteResult[list[FragmentMetadata]]):
+    target: tuple[str, str]
 
 
 def _dataset_stats(dataset: lance.LanceDataset) -> MicroPartition:
@@ -78,6 +91,7 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
         mode: Literal["create", "append", "overwrite", "insert_overwrite"] = "create",
         io_config: IOConfig | None = None,
         *,
+        branch: str | None = None,
         overwrite_where: str | None = None,
         table_id: list[str] | None = None,
         namespace_impl: str | None = None,
@@ -106,6 +120,11 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
         self._write_mode: LancePhysicalWriteMode = "append" if mode == "insert_overwrite" else mode
         self._overwrite_where = overwrite_where.strip() if overwrite_where is not None else None
         self._uri = uri
+        self._branch = branch
+        if branch == "":
+            raise ValueError("branch must be a non-empty name")
+        if mode == "create" and branch is not None:
+            raise ValueError("mode='create' creates a table. Use append or overwrite for an existing branch.")
         self._namespace_impl = namespace_impl
         self._namespace_properties = namespace_properties
         self._table_id = table_id
@@ -142,6 +161,9 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
         self._effective_pyarrow_schema: pa.Schema | None = None
         self._version: int = 0
         self._table_schema: pa.Schema | None = None
+        self._target: DatasetOpenContext | None = None
+        self._driver_dataset: lance.LanceDataset | None = None
+        self._checkpoint_target: tuple[str, str] | None = None
 
         self._schema = Schema._from_field_name_and_types(
             [
@@ -160,11 +182,31 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
         dataset opens happen.
         """
         resolved = self._resolve_table()
-        self._table_uri = resolved.uri
+        self._table_uri = normalize_dataset_uri(resolved.uri)
         self._storage_options = self._merged_storage_options(resolved)
         self._managed_versioning = resolved.managed_versioning
 
         existing = self._absorb_existing_dataset()
+        self._driver_dataset = existing
+        self._target = None
+        if existing is not None:
+            self._target = DatasetOpenContext.from_dataset(
+                existing,
+                uri=self._table_uri,
+                branch=self._branch,
+                checkout=self._branch is not None,
+                storage_options=self._storage_options,
+                namespace_impl=self._namespace_impl,
+                namespace_properties=self._namespace_properties,
+                table_id=self._table_id,
+                managed_versioning=self._managed_versioning,
+            )
+        if self._checkpoint is not None:
+            assert self._target is not None and self._target.identity is not None
+            branch = self._target.identity.branch
+            root = branch_root_uri(self._table_uri, branch) if branch != "main" else self._table_uri
+            self._checkpoint_target = root, branch
+            self._checkpointed_write_results()
         existing_version = getattr(existing, "data_storage_version", None) if existing is not None else None
         self._data_storage_version = resolve_storage_version(
             self._requested_storage_version,
@@ -186,7 +228,7 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
 
     def _ensure_started(self) -> None:
         """Resolve the table if this checkpoint path runs before write_sink().start()."""
-        if self._table_uri is None:
+        if self._effective_pyarrow_schema is None:
             self.start()
 
     def _validate_overwrite_where_against_table(self, dataset: lance.LanceDataset) -> None:
@@ -224,7 +266,7 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
     def _resolve_table(self) -> ResolvedNamespaceTable:
         if self._uri is not None:
             return ResolvedNamespaceTable(uri=str(self._uri))
-        mode = self._write_mode if self._write_mode in ("create", "overwrite") else "read"
+        mode = self._write_mode if self._branch is None and self._write_mode in ("create", "overwrite") else "read"
         resolved = resolve_namespace_table(
             namespace_impl=self._namespace_impl,
             namespace_properties=self._namespace_properties,
@@ -345,9 +387,13 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
         - Raises ``FileExistsError`` if creating where a regular file already lives.
         """
         dataset: lance.LanceDataset | None
+        assert self._table_uri is not None
         try:
-            dataset = lance.dataset(
-                self._dataset_uri_arg, storage_options=self._storage_options, **self._namespace_kwargs
+            dataset = open_resolved_dataset(
+                self._table_uri,
+                storage_options=self._storage_options,
+                managed_versioning=self._managed_versioning,
+                **self._namespace_kwargs,
             )
         except (ValueError, FileNotFoundError, OSError) as e:
             # Pinned to the Rust message format; lance has no typed exception. See test_lance_message_format_unchanged.
@@ -358,17 +404,31 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
                 raise
 
         if dataset is None:
-            if self._write_mode == "append":
+            if self._write_mode == "append" or self._branch is not None:
                 raise ValueError(f"Cannot {self._mode} to non-existent Lance dataset.")
+            if self._uri is not None:
+                for root in possible_branch_roots(self._table_uri):
+                    try:
+                        lance.dataset(root, storage_options=self._storage_options)
+                    except (ValueError, FileNotFoundError, OSError) as e:
+                        if "was not found" not in str(e):
+                            raise
+                    else:
+                        raise ValueError("The target branch does not exist. Create it in Lance before writing.")
             if self._write_mode == "create" and self._storage_options is None and self._table_uri is not None:
                 p = pathlib.Path(self._table_uri)
                 if p.is_file():
                     raise FileExistsError("Target path points to a file, cannot create a dataset here.")
             return None
 
+        if self._branch is not None:
+            uri_branch = dataset_branch(dataset)
+            if uri_branch not in ("main", self._branch):
+                raise ValueError(f"branch {self._branch!r} conflicts with dataset URI branch {uri_branch!r}")
+            dataset = checkout_branch(dataset, self._branch)
         table_schema = dataset.schema
         self._table_schema = table_schema
-        self._version = dataset.latest_version
+        self._version = dataset.version
 
         if self._write_mode == "create":
             raise ValueError(
@@ -411,6 +471,7 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
         is only needed later by finalize().
         """
         state = self.__dict__.copy()
+        state["_driver_dataset"] = None
         if self._checkpoint_enabled:
             state["_checkpoint"] = None
         return state
@@ -424,34 +485,47 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
             return input_table.cast(target_schema)
         return pa.Table.from_batches(input_table.to_batches(), target_schema)
 
-    def _write_arrow_table(self, table: pa.Table) -> WriteResult[list[FragmentMetadata]]:
-        assert self._table_uri is not None, "LanceDataSink.start() must run before writes"
+    def _write_arrow_table(
+        self, table: pa.Table, target: lance.LanceDataset | str
+    ) -> WriteResult[list[FragmentMetadata]]:
         wrapped = self._blob.wrap_table(table)
-        fragments = lance.fragment.write_fragments(
-            wrapped,
-            dataset_uri=self._table_uri,
-            mode=self._write_mode,
-            storage_options=self._storage_options,
-            max_rows_per_file=self._max_rows_per_file,
-            max_rows_per_group=self._max_rows_per_group,
-            max_bytes_per_file=self._max_bytes_per_file,
-            data_storage_version=self._data_storage_version,
-            use_legacy_format=self._use_legacy_format,
-            enable_stable_row_ids=self._enable_stable_row_ids,
-            **get_write_fragments_kwargs(self._namespace_impl, self._namespace_properties, self._table_id),
+        fragments = cast(
+            list[FragmentMetadata],
+            lance.fragment.write_fragments(
+                wrapped,
+                dataset_uri=target,
+                mode=self._write_mode,
+                storage_options=self._storage_options,
+                max_rows_per_file=self._max_rows_per_file,
+                max_rows_per_group=self._max_rows_per_group,
+                max_bytes_per_file=self._max_bytes_per_file,
+                data_storage_version=self._data_storage_version,
+                use_legacy_format=self._use_legacy_format,
+                enable_stable_row_ids=self._enable_stable_row_ids,
+                **get_write_fragments_kwargs(self._namespace_impl, self._namespace_properties, self._table_id),
+            ),
         )
-        # Sum on-disk sizes from fragment metadata. Lance Blob V2 sidecar .blob
-        # files are not tracked in FragmentMetadata.files (out of scope here).
+        # Blob V2 sidecars are not included in FragmentMetadata.files.
         bytes_written = sum(
             (f.file_size_bytes or 0) for frag in fragments for f in (getattr(frag, "files", None) or ())
         )
+        if self._checkpoint_enabled:
+            assert self._checkpoint_target is not None
+            return _CheckpointWriteResult(fragments, bytes_written, wrapped.num_rows, self._checkpoint_target)
         return WriteResult(result=fragments, bytes_written=bytes_written, rows_written=wrapped.num_rows)
+
+    def _open_latest_target(self) -> lance.LanceDataset:
+        if self._target is not None:
+            return self._target.open_latest()
+        return lance.dataset(self._dataset_uri_arg, storage_options=self._storage_options, **self._namespace_kwargs)
 
     def _ensure_mem_wal_dataset(self) -> lance.LanceDataset:
         assert self._effective_pyarrow_schema is not None, "LanceDataSink.start() must run before writes"
         try:
-            ds = lance.dataset(self._dataset_uri_arg, storage_options=self._storage_options, **self._namespace_kwargs)
+            ds = self._open_latest_target()
         except (ValueError, FileNotFoundError, OSError):
+            if self._target is not None:
+                raise
             ds = None
 
         if ds is None:
@@ -492,6 +566,8 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
             yield from self._write_cow(micropartitions)
 
     def _write_cow(self, micropartitions: Iterator[MicroPartition]) -> Iterator[WriteResult[list[FragmentMetadata]]]:
+        assert self._table_uri is not None, "LanceDataSink.start() must run before writes"
+        target = self._target.open_pinned() if self._target is not None else self._table_uri
         buffer = _LanceFragmentBuffer(
             max_rows=self._max_rows_per_file,
             max_bytes=self._max_bytes_per_file,
@@ -504,15 +580,15 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
             # so Lance can split internally.
             if arrow_table.num_rows >= self._max_rows_per_file or arrow_table.nbytes >= self._max_bytes_per_file:
                 if buffer.has_rows():
-                    yield self._write_arrow_table(buffer.drain())
-                yield self._write_arrow_table(arrow_table)
+                    yield self._write_arrow_table(buffer.drain(), target)
+                yield self._write_arrow_table(arrow_table, target)
                 continue
 
             if buffer.add(arrow_table):
-                yield self._write_arrow_table(buffer.drain())
+                yield self._write_arrow_table(buffer.drain(), target)
 
         if buffer.has_rows():
-            yield self._write_arrow_table(buffer.drain())
+            yield self._write_arrow_table(buffer.drain(), target)
 
     def _write_mem_wal(
         self, micropartitions: Iterator[MicroPartition]
@@ -579,6 +655,14 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
                     "failed to decode Lance write_results from checkpoint store; "
                     "expected an Arrow IPC MicroPartition with a python `write_results` column"
                 ) from e
+        if write_results and self._checkpoint_target is not None:
+            target = self._checkpoint_target
+            for result in write_results:
+                if isinstance(result, _CheckpointWriteResult):
+                    if result.target != target:
+                        raise ValueError("Lance checkpoint contains staged fragments for a different table or branch")
+                elif target[1] != "main":
+                    raise ValueError("Lance checkpoint fragments lack a target branch. Use a new checkpoint store.")
         return write_results
 
     @staticmethod
@@ -608,6 +692,14 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
         assert self._checkpoint is not None
 
         version = max(self._dataset_version(dataset), 1)
+        if self._checkpoint_target is not None and self._checkpoint_target[1] != "main":
+            branch = self._checkpoint_target[1]
+            # The fork transaction cannot contain a sink commit key, and
+            # pylance 12 cannot deserialize this operation into Python.
+            fork_version = dataset.branches.list()[branch]["parent_version"]
+            version -= fork_version
+            if version <= 0:
+                return False
         for transaction in dataset.get_transactions(version):
             if transaction is None:
                 continue
@@ -631,7 +723,7 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
         if self._checkpoint is None:
             raise RuntimeError("checking a Lance checkpoint commit requires the driver-side CheckpointStore")
         self._ensure_started()
-        dataset = lance.dataset(self._dataset_uri_arg, storage_options=self._storage_options, **self._namespace_kwargs)
+        dataset = self._open_latest_target()
         return self._idempotence_key_exists(dataset)
 
     def _finalize_uncheckpointed(self, write_results: list[WriteResult[list[FragmentMetadata]]]) -> MicroPartition:
@@ -654,10 +746,22 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
             operation = lance.LanceOperation.Append(fragments)
 
         assert self._table_uri is not None, "LanceDataSink.start() must run before finalize"
-        # Unlike lance.dataset(), commit() requires a str base_uri even when a
-        # namespace client is passed; the namespace kwargs only register the commit.
+        target: str | lance.LanceDataset = self._table_uri
+        if self._target is not None:
+            self._target.validate_for_commit()
+            assert self._driver_dataset is not None
+            target = self._driver_dataset
+        elif self._table_id is not None:
+            DatasetOpenContext(
+                uri=self._table_uri,
+                version=0,
+                namespace_impl=self._namespace_impl,
+                namespace_properties=self._namespace_properties,
+                table_id=self._table_id,
+                managed_versioning=self._managed_versioning,
+            ).validate_namespace_binding()
         dataset = lance.LanceDataset.commit(
-            self._table_uri,
+            target,
             operation,
             read_version=self._version,
             storage_options=self._storage_options,
@@ -668,30 +772,13 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
     def _finalize_insert_overwrite(self, fragments: list[FragmentMetadata]) -> MicroPartition:
         """Delete the predicate's rows and add this batch's fragments in one commit."""
         from daft_lance.lance_insert_overwrite import apply_insert_overwrite
-        from daft_lance.namespace import DatasetOpenContext
 
-        assert self._table_uri is not None, "LanceDataSink.start() must run before finalize"
         assert self._overwrite_where is not None
+        assert self._target is not None, "insert_overwrite requires an existing dataset"
 
-        # Pinned to the version start() read: the deletions describe that snapshot,
-        # and the commit declares it as its read version.
-        pinned = lance.dataset(
-            self._dataset_uri_arg,
-            version=self._version,
-            storage_options=self._storage_options,
-            **self._namespace_kwargs,
-        )
-        open_context = DatasetOpenContext.from_dataset(
-            pinned,
-            self._table_uri,
-            storage_options=self._storage_options,
-            namespace_impl=self._namespace_impl,
-            namespace_properties=self._namespace_properties,
-            table_id=self._table_id,
-            managed_versioning=self._managed_versioning,
-        )
         dataset = apply_insert_overwrite(
-            open_context=open_context,
+            open_context=self._target,
+            driver_dataset=self._driver_dataset,
             predicate=self._overwrite_where,
             new_fragments=fragments,
         )
@@ -700,13 +787,11 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
                 "insert_overwrite matched no rows and wrote no data for predicate %r; no version created",
                 self._overwrite_where,
             )
-            dataset = lance.dataset(
-                self._dataset_uri_arg, storage_options=self._storage_options, **self._namespace_kwargs
-            )
+            dataset = self._open_latest_target()
         return _dataset_stats(dataset)
 
     def _finalize_mem_wal(self, write_results: list[WriteResult[list[FragmentMetadata]]]) -> MicroPartition:
-        dataset = lance.dataset(self._dataset_uri_arg, storage_options=self._storage_options, **self._namespace_kwargs)
+        dataset = self._open_latest_target()
 
         if self._compact_after_write:
             logger.info(
@@ -715,7 +800,6 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
                 self._mem_wal_total_bytes,
             )
             from daft_lance.lance_compaction import compact_files_internal
-            from daft_lance.namespace import DatasetOpenContext
 
             # Mem-WAL rejects namespace addressing up front (issue #54), so this
             # is always a uri-only table and the context carries no triple.
@@ -725,11 +809,10 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
                     dataset,
                     str(self._dataset_uri_arg),
                     storage_options=self._storage_options,
+                    branch=self._branch,
                 ),
             )
-            dataset = lance.dataset(
-                self._dataset_uri_arg, storage_options=self._storage_options, **self._namespace_kwargs
-            )
+            dataset = self._open_latest_target()
 
         return _dataset_stats(dataset)
 
@@ -743,8 +826,9 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
         assert self._checkpoint is not None
         self._ensure_started()
 
-        dataset = lance.dataset(self._dataset_uri_arg, storage_options=self._storage_options, **self._namespace_kwargs)
+        dataset = self._open_latest_target()
         pending_ids = self._pending_checkpoint_ids()
+        checkpointed_write_results = self._checkpointed_write_results()
 
         # Check the Lance history again at finalize time. The pre-check in
         # DataFrame.write_lance runs before the pipeline starts, so it can miss:
@@ -757,7 +841,6 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
                 self._checkpoint.store.mark_committed(pending_ids)
             return self._dataset_stats_result(dataset)
 
-        checkpointed_write_results = self._checkpointed_write_results()
         if not checkpointed_write_results:
             if write_results:
                 raise RuntimeError(
@@ -789,8 +872,10 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
             transaction_properties={DAFT_IDEMPOTENCE_KEY: self._checkpoint.idempotence_key},
         )
         assert self._table_uri is not None, "LanceDataSink.start() must run before finalize"
+        assert self._target is not None
+        self._target.validate_namespace_binding()
         committed_dataset = lance.LanceDataset.commit(
-            self._table_uri,
+            dataset,
             transaction,
             storage_options=self._storage_options,
             **self._namespace_commit_kwargs,

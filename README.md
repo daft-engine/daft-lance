@@ -414,6 +414,26 @@ Native namespace support in `daft.read_lance` / `DataFrame.write_lance` is track
 [Eventual-Inc/Daft#7282](https://github.com/Eventual-Inc/Daft/issues/7282); until that lands,
 use the `daft_lance` entry points shown above for namespace-addressed tables.
 
+### Branches and snapshots
+
+Use `branch` on the `daft_lance` entry points to select an existing Lance branch.
+Reads fix the branch and version during planning, including when `version` is a tag
+or the snapshot is selected by `asof`. Writes and maintenance operations apply to
+the selected branch. With no explicit branch, a branch-qualified URI also selects
+that branch. Workers check that the resolved snapshot still belongs to the
+branch selected during planning. Deleting and recreating that branch invalidates
+work planned against its previous incarnation.
+
+```python
+snapshot = daft_lance.read_lance("/data/events.lance", branch="experiment", version=2)
+daft_lance.write_lance(new_events, "/data/events.lance", branch="experiment", mode="append").collect()
+```
+
+For Blob materialization from a namespace-addressed dataset, pass the originating
+handle's `worker_open_context()` as `open_context` to `read_blobs` or `take_blobs`.
+For updates keyed by `_rowaddr` and `fragment_id`, derive those values from the
+target branch's snapshot.
+
 ## Migration
 
 The migration only requires replacing `daft.io.lance` with `daft_lance`.

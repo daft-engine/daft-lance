@@ -555,8 +555,9 @@ def _commit_update_messages(
         update_mode="rewrite_columns",
         updated_fragment_offsets=updated_fragment_offsets,
     )
+    open_context.validate_for_commit()
     committed = lance.LanceDataset.commit(
-        open_context.uri,
+        lance_ds,
         operation,
         read_version=lance_ds.version,
         commit_lock=commit_lock,

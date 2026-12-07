@@ -446,12 +446,13 @@ def test_construct_lance_dataset_empty_storage_options_falls_back_to_io_config(
     class FakeDataset:
         # construct_lance_dataset_handle pins this into open_kwargs["version"].
         version = 1
+        _ds = SimpleNamespace(serialized_manifest=lambda: b"\x62\x08test.txn")
 
     def fake_dataset(uri: Any, storage_options: Any = None, version: Any = None, **kwargs: Any) -> Any:
         captured["storage_options"] = storage_options
         return FakeDataset()
 
-    monkeypatch.setattr("daft_lance.utils.lance.dataset", fake_dataset)
+    monkeypatch.setattr(utils_mod, "open_resolved_dataset", fake_dataset)
 
     io_config = IOConfig(s3=S3Config(key_id="io-key", access_key="io-secret", region_name="us-east-1"))
     handle = utils_mod.construct_lance_dataset_handle("s3://bucket/t.lance", storage_options={}, io_config=io_config)
@@ -536,13 +537,14 @@ def test_construct_lance_dataset_storage_options_priority(monkeypatch: pytest.Mo
     class FakeDataset:
         # construct_lance_dataset_handle pins this into open_kwargs["version"].
         version = 1
+        _ds = SimpleNamespace(serialized_manifest=lambda: b"\x62\x08test.txn")
 
     def fake_dataset(uri: Any, storage_options: Any = None, version: Any = None, **kwargs: Any) -> Any:
         captured["uri"] = uri
         captured["storage_options"] = storage_options
         return FakeDataset()
 
-    monkeypatch.setattr("daft_lance.utils.lance.dataset", fake_dataset)
+    monkeypatch.setattr(utils_mod, "open_resolved_dataset", fake_dataset)
     monkeypatch.setattr(utils_mod, "get_namespace_kwargs", lambda *args: {})
     monkeypatch.setattr(
         utils_mod,
@@ -570,7 +572,7 @@ def test_construct_lance_dataset_storage_options_priority(monkeypatch: pytest.Mo
     assert merged["session_token"] == "vended-token"
     assert merged["user_option"] == "kept"  # user-provided keys survive
     assert merged["secret_access_key"] == "io-secret"  # io_config fills the gaps
-    assert captured["uri"] is None  # namespace addressing passes uri=None
+    assert captured["uri"] == "s3://bucket/t.lance"
     assert handle.storage_options == merged
     assert handle.uri == "s3://bucket/t.lance"
     assert handle.managed_versioning is True
@@ -586,12 +588,13 @@ def test_construct_lance_dataset_io_config_reaches_namespace_location(monkeypatc
     class FakeDataset:
         # construct_lance_dataset_handle pins this into open_kwargs["version"].
         version = 1
+        _ds = SimpleNamespace(serialized_manifest=lambda: b"\x62\x08test.txn")
 
     def fake_dataset(uri: Any, storage_options: Any = None, version: Any = None, **kwargs: Any) -> Any:
         captured["storage_options"] = storage_options
         return FakeDataset()
 
-    monkeypatch.setattr("daft_lance.utils.lance.dataset", fake_dataset)
+    monkeypatch.setattr(utils_mod, "open_resolved_dataset", fake_dataset)
     monkeypatch.setattr(utils_mod, "get_namespace_kwargs", lambda *args: {})
     monkeypatch.setattr(
         utils_mod,

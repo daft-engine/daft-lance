@@ -37,7 +37,7 @@ class FakeOpenContext:
         self.opens += 1
         return self.dataset
 
-    def open_latest(self):
+    def open_latest(self, driver_dataset=None):
         return self.open_pinned()
 
 

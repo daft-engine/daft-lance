@@ -28,13 +28,19 @@ a pylance call. Three design decisions shape the code:
 from __future__ import annotations
 
 import os
+from copy import copy
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote, urlparse
 
 import lance
+from lance.util import sanitize_ts
 from lance_namespace import DeclareTableResponse, DescribeTableResponse, LanceNamespace
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 _NAMESPACE_CACHE_SIZE = int(os.environ.get("DAFT_LANCE_NAMESPACE_CACHE_SIZE", "16"))
 
@@ -262,6 +268,144 @@ def pop_namespace_params(open_kwargs: dict[str, Any]) -> tuple[str | None, dict[
     )
 
 
+def checkout_branch(
+    dataset: lance.LanceDataset, branch: str, version: int | None = None, asof: Any = None
+) -> lance.LanceDataset:
+    if version is not None or asof is None:
+        return dataset.checkout_version((branch, version))
+    return checkout_asof(dataset.checkout_version((branch, None)), asof)
+
+
+def checkout_asof(dataset: lance.LanceDataset, asof: Any) -> lance.LanceDataset:
+    """Apply the same timestamp comparison as lance.dataset(asof=...)."""
+    cutoff = sanitize_ts(asof)
+    aware = cutoff.utcoffset() is not None
+    candidates = []
+    for item in dataset.versions():
+        timestamp = cast(datetime, item["timestamp"])
+        if (timestamp.astimezone() if aware else timestamp) < cutoff:
+            candidates.append(item["version"])
+    version = max(candidates, default=None)
+    if version is None:
+        raise ValueError(f"{cutoff} is earlier than the first version of this dataset")
+    return dataset.checkout_version(version)
+
+
+def branch_root_uri(uri: str, branch: str) -> str:
+    """Remove the physical branch suffix using the branch from the opened manifest."""
+    location = urlparse(uri)
+    path = location.path.rstrip("/")
+    for root in possible_branch_roots(uri):
+        suffix = path[len(urlparse(root).path) :]
+        if unquote(suffix) == f"/tree/{branch}":
+            return root
+    return uri
+
+
+def possible_branch_roots(uri: str) -> Iterator[str]:
+    """Look for an existing table above a path that does not open yet."""
+    location = urlparse(uri)
+    path = location.path.rstrip("/")
+    while "/tree/" in path:
+        path = path.rsplit("/tree/", 1)[0]
+        yield location._replace(path=path).geturl()
+
+
+def dataset_branch(dataset: lance.LanceDataset) -> str:
+    return _snapshot_manifest_fields(dataset)[0]
+
+
+def _read_varint(data: bytes, offset: int) -> tuple[int, int]:
+    value = 0
+    for shift in range(0, 70, 7):
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 127) << shift
+        if byte < 128:
+            return value, offset
+    raise ValueError("Invalid Lance manifest varint")
+
+
+def _snapshot_manifest_fields(dataset: lance.LanceDataset) -> tuple[str, bytes, bytes]:
+    """Read the stable fields in Lance's Manifest protobuf from the opened handle.
+
+    pylance 12 can retain the pre-checkout URI and cannot decode every branch
+    transaction. The manifest carries timestamp (7), transaction file (12),
+    and branch (20). Skip other fields, including unordered metadata maps.
+    """
+    data = dataset._ds.serialized_manifest()
+    fields: dict[int, bytes] = {}
+    offset = 0
+    while offset < len(data):
+        tag, offset = _read_varint(data, offset)
+        number, wire_type = tag >> 3, tag & 7
+        if wire_type == 2:
+            size, offset = _read_varint(data, offset)
+            if number in (7, 12, 20):
+                fields[number] = data[offset : offset + size]
+            offset += size
+        elif wire_type == 0:
+            _, offset = _read_varint(data, offset)
+        elif wire_type in (1, 5):
+            offset += 8 if wire_type == 1 else 4
+        else:
+            raise ValueError("Unsupported field in Lance manifest")
+    return fields.get(20, b"main").decode(), fields.get(7, b""), fields.get(12, b"")
+
+
+def _branch_generation(dataset: lance.LanceDataset, branch: str) -> tuple[tuple[int, str], ...]:
+    if branch == "main":
+        return ()
+    metadata = dataset.branches.list().get(branch)
+    if metadata is None or not metadata["branch_identifier"]:
+        raise ValueError(f"Lance branch {branch!r} has no verifiable generation")
+    return tuple(metadata["branch_identifier"])
+
+
+@dataclass(frozen=True)
+class SnapshotIdentity:
+    branch: str
+    generation: tuple[tuple[int, str], ...]
+    timestamp: bytes
+    transaction_file: bytes
+
+    @classmethod
+    def capture(cls, dataset: lance.LanceDataset) -> SnapshotIdentity:
+        branch, timestamp, transaction_file = _snapshot_manifest_fields(dataset)
+        if not timestamp and not transaction_file:
+            raise ValueError("The Lance manifest has no verifiable snapshot identity")
+        return cls(branch, _branch_generation(dataset, branch), timestamp, transaction_file)
+
+    def verify(self, dataset: lance.LanceDataset) -> None:
+        if self != self.capture(dataset):
+            raise ValueError("Lance snapshot identity changed after planning")
+
+
+def normalize_dataset_uri(uri: str) -> str:
+    location = _normalize_file_uri(uri)
+    parsed = urlparse(location)
+    if not parsed.scheme:
+        return os.path.realpath(location)
+    return location.rstrip("/") if parsed.path.rstrip("/") else location
+
+
+def open_resolved_dataset(
+    uri: str,
+    *,
+    version: int | None = None,
+    asof: Any = None,
+    managed_versioning: bool = False,
+    **options: Any,
+) -> lance.LanceDataset:
+    """Open a physical location without resolving a namespace table again."""
+    if options.get("table_id") is None:
+        return lance.dataset(uri, version=version, asof=asof, **options)
+    dataset = lance.LanceDataset(
+        uri, version=version, namespace_client_managed_versioning=managed_versioning, **options
+    )
+    return checkout_asof(dataset, asof) if version is None and asof is not None else dataset
+
+
 @dataclass(frozen=True)
 class DatasetOpenContext:
     """Everything a distributed worker needs to reopen a table, and nothing else.
@@ -277,10 +421,9 @@ class DatasetOpenContext:
     ``commit_lock`` and ``asof``:
 
     * the client is rebuilt per process from the triple via the ``lru_cache``;
-    * the manifest is omitted so the payload stays independent of fragment
-      count -- workers pay one pinned-manifest read instead;
-    * ``asof``/tags are already resolved by the driver into :attr:`version`, so
-      workers cannot drift onto a different snapshot.
+    * workers validate a compact snapshot identity against the reopened manifest;
+    * the driver resolves ``asof`` and tags before serializing the context.
+      A branch selected by checkout is recorded separately from the starting URI.
     """
 
     uri: str
@@ -296,6 +439,9 @@ class DatasetOpenContext:
     index_cache_size: int | None = None
     metadata_cache_size_bytes: int | None = None
     default_scan_options: dict[str, Any] | None = field(default=None, repr=False)
+    branch: str | None = None
+    identity: SnapshotIdentity | None = None
+    open_options: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_dataset(
@@ -312,8 +458,14 @@ class DatasetOpenContext:
         index_cache_size: int | None = None,
         metadata_cache_size_bytes: int | None = None,
         default_scan_options: dict[str, Any] | None = None,
+        branch: str | None = None,
+        checkout: bool = True,
+        open_options: dict[str, Any] | None = None,
     ) -> DatasetOpenContext:
         """Derive a context from the snapshot the driver actually opened."""
+        identity = SnapshotIdentity.capture(dataset)
+        if branch is not None and branch != identity.branch:
+            raise ValueError(f"branch {branch!r} does not match the Dataset snapshot branch {identity.branch!r}")
         return cls(
             uri=uri,
             version=dataset.version,
@@ -326,6 +478,9 @@ class DatasetOpenContext:
             index_cache_size=index_cache_size,
             metadata_cache_size_bytes=metadata_cache_size_bytes,
             default_scan_options=default_scan_options,
+            branch=identity.branch if checkout else None,
+            identity=identity,
+            open_options=dict(open_options or {}),
         )
 
     @property
@@ -351,18 +506,19 @@ class DatasetOpenContext:
         constructor still installs the namespace wiring (credential provider and,
         when the catalog manages versioning, the commit handler).
         """
-        return lance.LanceDataset(
+        dataset = open_resolved_dataset(
             self.uri,
-            version=version,
+            version=version if self.branch is None else None,
             storage_options=self.storage_options,
             block_size=self.block_size,
             index_cache_size=self.index_cache_size,
             metadata_cache_size_bytes=self.metadata_cache_size_bytes,
             default_scan_options=self.default_scan_options,
-            namespace_client=get_or_create_namespace(self.namespace_impl, self.namespace_properties),
-            table_id=self.table_id,
-            namespace_client_managed_versioning=self.managed_versioning,
+            managed_versioning=self.managed_versioning,
+            **self.namespace_kwargs,
+            **self.open_options,
         )
+        return checkout_branch(dataset, self.branch, version) if self.branch is not None else dataset
 
     def open_pinned(self) -> lance.LanceDataset:
         """Open the exact snapshot the driver planned against.
@@ -370,11 +526,43 @@ class DatasetOpenContext:
         Every worker must see the same fragment ids and schema the coordinator
         used to build its plan, so this is the default for worker code.
         """
-        return self._open(self.version)
+        dataset = self._open(self.version)
+        if self.identity is not None:
+            self.identity.verify(dataset)
+        return dataset
 
-    def open_latest(self) -> lance.LanceDataset:
+    def open_latest(self, driver_dataset: lance.LanceDataset | None = None) -> lance.LanceDataset:
         """Open the newest version; only for coordinator steps that must observe worker output."""
-        return self._open(None)
+        if driver_dataset is None:
+            dataset = self._open(None)
+        else:
+            self.validate_namespace_binding()
+            dataset = copy(driver_dataset)
+            dataset.checkout_latest()  # type: ignore[no-untyped-call]
+        if self.identity is not None:
+            self.identity.verify(dataset.checkout_version(self.version))
+        return dataset
+
+    def validate_namespace_binding(self) -> None:
+        """Check the catalog still registers the selected table before publishing."""
+        if self.table_id is None:
+            return
+        resolved = resolve_namespace_table(
+            namespace_impl=self.namespace_impl,
+            namespace_properties=self.namespace_properties,
+            table_id=self.table_id,
+        )
+        if resolved is None or (
+            normalize_dataset_uri(resolved.uri) != normalize_dataset_uri(self.uri)
+            or resolved.managed_versioning != self.managed_versioning
+        ):
+            raise ValueError("Lance namespace table binding changed after planning")
+
+    def validate_for_commit(self) -> None:
+        """Validate the published target without replacing the driver's Dataset."""
+        self.validate_namespace_binding()
+        if self.identity is not None:
+            self.open_pinned()
 
 
 def open_dataset_from_open_kwargs(ds_uri: str | None, open_kwargs: dict[str, Any] | None) -> lance.LanceDataset:
@@ -384,6 +572,9 @@ def open_dataset_from_open_kwargs(ds_uri: str | None, open_kwargs: dict[str, Any
     triple travels with the task; the client is re-created here via the lru cache.
     """
     open_kwargs = dict(open_kwargs or {})
+    snapshot = open_kwargs.pop("snapshot", None)
+    if isinstance(snapshot, DatasetOpenContext):
+        return snapshot.open_pinned()
     namespace_impl, namespace_properties, table_id = pop_namespace_params(open_kwargs)
     return lance.dataset(
         None if has_namespace_params(namespace_impl, table_id) else ds_uri,

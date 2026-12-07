@@ -50,6 +50,7 @@ def read_lance(
     include_fragment_id: bool | None = None,
     checkpoint: CheckpointConfig | None = None,
     *,
+    branch: str | None = None,
     table_id: list[str] | None = None,
     namespace_impl: str | None = None,
     namespace_properties: dict[str, str] | None = None,
@@ -62,6 +63,7 @@ def read_lance(
         io_config: A custom IOConfig to use when accessing Lance data. Defaults to None.
         table_id: Table identifier within the namespace, e.g. ["catalog", "schema", "table"].
             Mutually exclusive with ``uri``.
+        branch: Name of an existing Lance branch. Defaults to the branch selected by the table location or tag.
         namespace_impl: Lance Namespace implementation, e.g. "dir" or "rest".
         namespace_properties: Properties for connecting to the namespace, e.g.
             {"root": "/data"} for "dir" or {"uri": "http://host:port"} for "rest".
@@ -158,6 +160,7 @@ def read_lance(
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         table_id=table_id,
+        branch=branch,
         version=version,
         asof=asof,
         block_size=block_size,
@@ -186,6 +189,7 @@ def merge_columns(
     uri: str | pathlib.Path | None = None,
     io_config: IOConfig | None = None,
     *,
+    branch: str | None = None,
     table_id: list[str] | None = None,
     namespace_impl: str | None = None,
     namespace_properties: dict[str, str] | None = None,
@@ -213,6 +217,7 @@ def merge_columns(
         io_config: A custom IOConfig to use when accessing Lance data. Defaults to None.
         table_id: Table identifier within the namespace, e.g. ["catalog", "schema", "table"].
             Mutually exclusive with ``uri``.
+        branch: Name of an existing Lance branch. Defaults to the branch selected by the table location or tag.
         namespace_impl: Lance Namespace implementation, e.g. "dir" or "rest".
         namespace_properties: Properties for connecting to the namespace, e.g.
             {"root": "/data"} for "dir" or {"uri": "http://host:port"} for "rest".
@@ -261,6 +266,7 @@ def merge_columns(
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         table_id=table_id,
+        branch=branch,
         version=version,
         asof=asof,
         block_size=block_size,
@@ -287,6 +293,7 @@ def merge_columns_df(
     uri: str | pathlib.Path | None = None,
     io_config: IOConfig | None = None,
     *,
+    branch: str | None = None,
     table_id: list[str] | None = None,
     namespace_impl: str | None = None,
     namespace_properties: dict[str, str] | None = None,
@@ -317,6 +324,7 @@ def merge_columns_df(
         io_config: A custom IOConfig to use when accessing Lance data. Defaults to None.
         table_id: Table identifier within the namespace, e.g. ["catalog", "schema", "table"].
             Mutually exclusive with ``uri``.
+        branch: Name of an existing Lance branch. Defaults to the branch selected by the table location or tag.
         namespace_impl: Lance Namespace implementation, e.g. "dir" or "rest".
         namespace_properties: Properties for connecting to the namespace, e.g.
             {"root": "/data"} for "dir" or {"uri": "http://host:port"} for "rest".
@@ -367,6 +375,7 @@ def merge_columns_df(
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         table_id=table_id,
+        branch=branch,
         version=version,
         asof=asof,
         block_size=block_size,
@@ -401,6 +410,7 @@ def update_columns(
     uri: str | pathlib.Path | None = None,
     io_config: IOConfig | None = None,
     *,
+    branch: str | None = None,
     transform: dict[str, str] | BatchUDF | Callable[[pa.RecordBatch], pa.RecordBatch],
     where: str | None = None,
     columns: Sequence[str] | None = None,
@@ -528,6 +538,7 @@ def update_columns(
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         table_id=table_id,
+        branch=branch,
         block_size=block_size,
         commit_lock=commit_lock,
         index_cache_size=index_cache_size,
@@ -556,6 +567,7 @@ def update_columns_df(
     uri: str | pathlib.Path | None = None,
     io_config: IOConfig | None = None,
     *,
+    branch: str | None = None,
     columns: Sequence[str],
     table_id: list[str] | None = None,
     namespace_impl: str | None = None,
@@ -639,6 +651,7 @@ def update_columns_df(
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         table_id=table_id,
+        branch=branch,
         block_size=block_size,
         commit_lock=commit_lock,
         index_cache_size=index_cache_size,
@@ -659,6 +672,7 @@ def create_scalar_index(
     uri: str | pathlib.Path | None = None,
     io_config: IOConfig | None = None,
     *,
+    branch: str | None = None,
     table_id: list[str] | None = None,
     namespace_impl: str | None = None,
     namespace_properties: dict[str, str] | None = None,
@@ -691,6 +705,7 @@ def create_scalar_index(
         io_config: A custom IOConfig to use when accessing Lance data. Defaults to None.
         table_id: Table identifier within the namespace, e.g. ["catalog", "schema", "table"].
             Mutually exclusive with ``uri``.
+        branch: Name of an existing Lance branch. Defaults to the branch selected by the table location or tag.
         namespace_impl: Lance Namespace implementation, e.g. "dir" or "rest".
         namespace_properties: Properties for connecting to the namespace, e.g.
             {"root": "/data"} for "dir" or {"uri": "http://host:port"} for "rest".
@@ -793,6 +808,7 @@ def create_scalar_index(
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         table_id=table_id,
+        branch=branch,
         version=version,
         asof=asof,
         block_size=block_size,
@@ -822,6 +838,7 @@ def create_vector_index(
     uri: str | pathlib.Path | None = None,
     io_config: IOConfig | None = None,
     *,
+    branch: str | None = None,
     table_id: list[str] | None = None,
     namespace_impl: str | None = None,
     namespace_properties: dict[str, Any] | None = None,
@@ -868,6 +885,7 @@ def create_vector_index(
         io_config: A custom IOConfig to use when accessing LanceDB data. Defaults to None.
         table_id: Table identifier within the namespace, e.g. ["catalog", "schema", "table"].
             Mutually exclusive with ``uri``.
+        branch: Name of an existing Lance branch. Defaults to the branch selected by the table location or tag.
         namespace_impl: Lance Namespace implementation, e.g. "dir" or "rest".
         namespace_properties: Properties for connecting to the namespace, e.g.
             {"root": "/data"} for "dir" or {"uri": "http://host:port"} for "rest".
@@ -973,6 +991,7 @@ def create_vector_index(
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         table_id=table_id,
+        branch=branch,
         version=version,
         asof=asof,
         block_size=block_size,
@@ -1005,6 +1024,7 @@ def optimize_indices(
     uri: str | pathlib.Path | None = None,
     io_config: IOConfig | None = None,
     *,
+    branch: str | None = None,
     table_id: list[str] | None = None,
     namespace_impl: str | None = None,
     namespace_properties: dict[str, str] | None = None,
@@ -1038,6 +1058,7 @@ def optimize_indices(
         io_config: A custom IOConfig to use when accessing Lance data. Defaults to None.
         table_id: Table identifier within the namespace, e.g. ["catalog", "schema", "table"].
             Mutually exclusive with ``uri``.
+        branch: Name of an existing Lance branch. Defaults to the branch selected by the table location or tag.
         namespace_impl: Lance Namespace implementation, e.g. "dir" or "rest".
         namespace_properties: Properties for connecting to the namespace, e.g.
             {"root": "/data"} for "dir" or {"uri": "http://host:port"} for "rest".
@@ -1083,6 +1104,7 @@ def optimize_indices(
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         table_id=table_id,
+        branch=branch,
         block_size=block_size,
         commit_lock=commit_lock,
         index_cache_size=index_cache_size,
@@ -1103,6 +1125,7 @@ def compact_files(
     uri: str | pathlib.Path | None = None,
     io_config: IOConfig | None = None,
     *,
+    branch: str | None = None,
     table_id: list[str] | None = None,
     namespace_impl: str | None = None,
     namespace_properties: dict[str, str] | None = None,
@@ -1128,6 +1151,7 @@ def compact_files(
         io_config: A custom IOConfig to use when accessing Lance data. Defaults to None.
         table_id: Table identifier within the namespace, e.g. ["catalog", "schema", "table"].
             Mutually exclusive with ``uri``.
+        branch: Name of an existing Lance branch. Defaults to the branch selected by the table location or tag.
         namespace_impl: Lance Namespace implementation, e.g. "dir" or "rest".
         namespace_properties: Properties for connecting to the namespace, e.g.
             {"root": "/data"} for "dir" or {"uri": "http://host:port"} for "rest".
@@ -1169,6 +1193,7 @@ def compact_files(
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,
         table_id=table_id,
+        branch=branch,
         version=version,
         asof=asof,
         block_size=block_size,
@@ -1195,6 +1220,7 @@ def write_lance(
     io_config: IOConfig | None = None,
     schema: Schema | pa.Schema | None = None,
     *,
+    branch: str | None = None,
     overwrite_where: str | None = None,
     table_id: list[str] | None = None,
     namespace_impl: str | None = None,
@@ -1217,6 +1243,7 @@ def write_lance(
             with, ``mode="insert_overwrite"``. Uses Lance's SQL filter dialect, e.g.
             ``"dt = DATE '2026-08-25'"``.
         table_id: Table identifier within the namespace, e.g. ["catalog", "schema", "table"].
+        branch: Name of an existing Lance branch. Defaults to the branch selected by the table location or tag.
         namespace_impl: Lance Namespace implementation, e.g. "dir" or "rest".
         namespace_properties: Properties for connecting to the namespace, e.g.
             {"root": "/data"} for "dir" or {"uri": "http://host:port"} for "rest".
@@ -1255,6 +1282,7 @@ def write_lance(
         mode,
         io_config,
         overwrite_where=overwrite_where,
+        branch=branch,
         table_id=table_id,
         namespace_impl=namespace_impl,
         namespace_properties=namespace_properties,

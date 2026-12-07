@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import lance
@@ -12,6 +13,7 @@ from daft.datatype import DataType
 from daft.dependencies import pa
 from daft.series import Series
 from daft_lance._metadata import LANCE_BLOB_DESCRIPTOR_TYPE
+from daft_lance.namespace import DatasetOpenContext, SnapshotIdentity, normalize_dataset_uri
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -289,13 +291,64 @@ def _runner_is_ray() -> bool:
     return daft.runners.get_or_infer_runner_type() == "ray"
 
 
-def take_blobs(df: DataFrame, ds: lance.LanceDataset, column: str) -> DataFrame:
+class _BlobSnapshot:
+    def __init__(self, context: DatasetOpenContext) -> None:
+        self._context = context
+        self._dataset: lance.LanceDataset | None = None
+        self._lock = Lock()
+
+    def __reduce__(self) -> tuple[type[_BlobSnapshot], tuple[DatasetOpenContext]]:
+        return type(self), (self._context,)
+
+    def dataset(self) -> lance.LanceDataset:
+        with self._lock:
+            if self._dataset is None:
+                self._dataset = self._context.open_pinned()
+            return self._dataset
+
+
+def _blob_snapshot(ds: lance.LanceDataset, open_context: DatasetOpenContext | None) -> _BlobSnapshot:
+    if ds._namespace_client is not None and (
+        open_context is None or open_context.namespace_impl is None or open_context.table_id != ds._table_id
+    ):
+        raise ValueError("Pass open_context from the namespace dataset's LanceDatasetHandle to preserve its table ID.")
+    context = open_context
+    if context is None:
+        context = DatasetOpenContext.from_dataset(
+            ds,
+            normalize_dataset_uri(ds.uri),
+            storage_options=ds._storage_options,
+            open_options={"base_store_params": ds._base_store_params},
+        )
+    identity = SnapshotIdentity.capture(ds) if open_context is not None else context.identity
+    if context.version != ds.version or (context.identity is not None and context.identity != identity):
+        raise ValueError("open_context must identify the same Lance table, branch and version as ds")
+    reopened = context.open_pinned()
+    if (context.identity is None and SnapshotIdentity.capture(reopened) != identity) or normalize_dataset_uri(
+        ds.uri
+    ) not in {
+        normalize_dataset_uri(context.uri),
+        normalize_dataset_uri(reopened.uri),
+    }:
+        raise ValueError("open_context must identify the same Lance table, branch and version as ds")
+    return _BlobSnapshot(context)
+
+
+def take_blobs(
+    df: DataFrame,
+    ds: lance.LanceDataset,
+    column: str,
+    *,
+    open_context: DatasetOpenContext | None = None,
+) -> DataFrame:
     """Replace the blob descriptor column with lazy ``lance.BlobFile`` handles.
 
     Mirrors ``LanceDataset.take_blobs``: each value is a file-like handle that
     reads the blob on demand and supports range reads. ``BlobFile`` cannot be
     pickled, so this only works on the native runner; use :func:`read_blobs`
     on Ray.
+    Pass the originating handle's ``worker_open_context()`` when using a
+    namespace-addressed dataset.
     """
     # (1) Validate that we can actually materialize the blobs. The runner check is
     #     best-effort: a runner set to Ray after this call is not detected.
@@ -305,11 +358,12 @@ def take_blobs(df: DataFrame, ds: lance.LanceDataset, column: str) -> DataFrame:
             "Use daft_lance.read_blobs to materialize blobs as binary instead."
         )
     _validate_blob_column(df, column)
+    snapshot = _blob_snapshot(ds, open_context)
 
     # 2. Create a UDF closure over the lance dataset so we can take the blobs.
     @daft.func.batch(return_dtype=daft.DataType.python())
     def take_blobs_udf(row_ids: Series):  # type: ignore[no-untyped-def]
-        blobs = ds.take_blobs(column, ids=row_ids.to_pylist())
+        blobs = snapshot.dataset().take_blobs(column, ids=row_ids.to_pylist())
         return Series.from_pylist(blobs, name=column, dtype=DataType.python(), pyobj="force")
 
     # 3. Return the new DataFrame with the column replaced by the logical lance blob type (python objects).
@@ -323,6 +377,7 @@ def read_blobs(
     *,
     batch_size: int = 16,
     io_buffer_size: int | None = None,
+    open_context: DatasetOpenContext | None = None,
 ) -> DataFrame:
     """Replace the blob descriptor column with the full blob payloads as binary.
 
@@ -340,13 +395,13 @@ def read_blobs(
     if batch_size < 1:
         raise ValueError(f"batch_size must be at least 1, got {batch_size}")
 
-    # 2. Create a UDF closure over the lance dataset so we can read the blobs. The dataset
-    #    pickles with its version and manifest, so workers read the same snapshot.
+    snapshot = _blob_snapshot(ds, open_context)
+
     @daft.func.batch(return_dtype=DataType.binary(), batch_size=batch_size)
     def read_blobs_udf(row_ids: Series) -> Series:
         ids = row_ids.to_pylist()
         valid = [i for i, row_id in enumerate(ids) if row_id is not None]
-        blobs = ds.read_blobs(
+        blobs = snapshot.dataset().read_blobs(
             column,
             ids=[ids[i] for i in valid],
             io_buffer_size=io_buffer_size,
