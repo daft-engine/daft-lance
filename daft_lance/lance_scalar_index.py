@@ -307,6 +307,7 @@ def create_scalar_index_internal(
 
     _create_segmented_index(
         open_context=open_context,
+        driver_dataset=lance_ds,
         column=column,
         index_type=index_type,
         name=name,
@@ -322,6 +323,7 @@ def create_scalar_index_internal(
 def _create_segmented_index(
     open_context: DatasetOpenContext,
     *,
+    driver_dataset: lance.LanceDataset,
     column: str,
     index_type: str,
     name: str,
@@ -376,7 +378,7 @@ def _create_segmented_index(
 
     # Reload dataset to pick up the latest version (segment files were written
     # by workers against the version that was current at their invocation time).
-    lance_ds = open_context.open_latest()
+    lance_ds = open_context.open_latest(driver_dataset)
     _validate_segments_against_manifest(lance_ds, index_metas, expected_fragment_ids)
 
     logger.info(
@@ -483,5 +485,6 @@ def optimize_indices_internal(
         indices if indices is not None else "(all)",
         num_indices_to_merge,
     )
+    open_context.validate_for_commit()
     lance_ds.optimize.optimize_indices(**call_kwargs)  # type: ignore[no-untyped-call, unused-ignore]
     return open_context.open_latest()

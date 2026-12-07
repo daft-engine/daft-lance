@@ -98,8 +98,9 @@ def merge_columns_internal(
     if new_schema is None:
         raise ValueError("No schema for new fragment found")
     op = lance.LanceOperation.Merge(fragment_metas, new_schema)
+    open_context.validate_for_commit()
     return lance_ds.commit(
-        open_context.uri,
+        lance_ds,
         op,
         read_version=lance_ds.version,
         storage_options=open_context.storage_options,
@@ -442,8 +443,9 @@ def _merge_fast_path(
     _include_untouched_fragments(fragment_metas, lance_ds)
 
     op = lance.LanceOperation.Merge(fragment_metas, new_schema)
+    open_context.validate_for_commit()
     return lance.LanceDataset.commit(
-        open_context.uri,
+        lance_ds,
         op,
         read_version=lance_ds.version,
         storage_options=open_context.storage_options,
@@ -491,8 +493,9 @@ def _merge_slow_path(
         return lance_ds
     _include_untouched_fragments(fragment_metas, lance_ds)
     op = lance.LanceOperation.Merge(fragment_metas, new_schema)
+    open_context.validate_for_commit()
     return lance_ds.commit(
-        open_context.uri,
+        lance_ds,
         op,
         read_version=lance_ds.version,
         storage_options=open_context.storage_options,

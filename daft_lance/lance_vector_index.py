@@ -344,7 +344,7 @@ def create_vector_index_internal(
     index_metas = [pickle.loads(raw) for raw in collected.to_pydict()["index_meta"]]
 
     # Phase 3: validate against the live manifest and commit atomically.
-    lance_ds = open_context.open_latest()
+    lance_ds = open_context.open_latest(lance_ds)
     if not replace and _index_exists(lance_ds, name):
         raise ValueError(f"Index '{name}' changed during the build; retry against the latest dataset version.")
     if replace:

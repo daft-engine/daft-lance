@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import lance
 
@@ -11,10 +11,13 @@ from daft.io.object_store_options import io_config_to_storage_options
 from daft.logical.schema import Schema as DaftSchema
 from daft_lance.namespace import (
     DatasetOpenContext,
+    checkout_branch,
+    dataset_branch,
     get_namespace_commit_kwargs,
     get_namespace_kwargs,
-    has_namespace_params,
     merge_storage_options,
+    normalize_dataset_uri,
+    open_resolved_dataset,
     resolve_namespace_table,
     validate_uri_or_namespace,
 )
@@ -65,27 +68,8 @@ class LanceDatasetHandle:
         )
 
     def worker_open_context(self) -> DatasetOpenContext:
-        """Derive the serializable context distributed maintenance workers reopen from.
-
-        Note this pins :attr:`dataset`'s *resolved* version rather than the
-        caller's ``version``/``asof`` request, so every worker lands on the exact
-        snapshot the driver planned against.
-        """
-        return DatasetOpenContext.from_dataset(
-            self.dataset,
-            self.uri,
-            storage_options=self.storage_options,
-            namespace_impl=self.open_kwargs.get("namespace_impl"),
-            namespace_properties=self.open_kwargs.get("namespace_properties"),
-            table_id=self.open_kwargs.get("table_id"),
-            managed_versioning=self.managed_versioning,
-            block_size=self.open_kwargs.get("block_size"),
-            index_cache_size=self.open_kwargs.get("index_cache_size"),
-            metadata_cache_size_bytes=self.open_kwargs.get("metadata_cache_size_bytes"),
-            # The stripped variant that was actually handed to pylance; the
-            # unstripped copy on this handle is for Daft planning only.
-            default_scan_options=self.open_kwargs.get("default_scan_options"),
-        )
+        """Return the pinned snapshot shared by scan and maintenance workers."""
+        return cast(DatasetOpenContext, self.open_kwargs["snapshot"])
 
 
 def distribute_fragments_balanced(fragments: list[Any], fragment_group_size: int) -> list[dict[str, list[int]]]:
@@ -163,6 +147,8 @@ def construct_lance_dataset_handle(
     namespace_impl: str | None = None,
     namespace_properties: dict[str, str] | None = None,
     table_id: list[str] | None = None,
+    *,
+    branch: str | None = None,
     **kwargs: Any,
 ) -> LanceDatasetHandle:
     """Construct a Lance dataset and retain its reusable open context.
@@ -209,36 +195,67 @@ def construct_lance_dataset_handle(
         # Non-dict defaults are forwarded as-is.
         kwargs["default_scan_options"] = original_default_scan_options
 
-    dataset_uri = None if has_namespace_params(namespace_impl, table_id) else resolved_uri
-    dataset = lance.dataset(
-        dataset_uri,
+    if branch == "":
+        raise ValueError("branch must be a non-empty name")
+    tag = version if isinstance(version, str) else None
+    pinned_version = version if isinstance(version, int) else None
+    asof = kwargs.pop("asof", None)
+    select_ref = branch is not None or tag is not None
+    resolved_uri = normalize_dataset_uri(resolved_uri)
+    dataset = open_resolved_dataset(
+        resolved_uri,
         storage_options=merged_storage_options,
-        version=version,
+        version=None if select_ref else pinned_version,
+        asof=None if select_ref else asof,
+        managed_versioning=managed_versioning,
         **get_namespace_kwargs(namespace_impl, namespace_properties, table_id),
         **kwargs,
     )
+    if branch is not None:
+        location_branch = dataset_branch(dataset)
+        if location_branch not in ("main", branch):
+            raise ValueError(f"branch {branch!r} conflicts with dataset URI branch {location_branch!r}")
+    if tag is not None:
+        tag_ref = dataset.tags.list().get(tag)
+        if tag_ref is None:
+            raise ValueError(f"Lance tag {tag!r} was not found")
+        tag_branch = tag_ref["branch"] or "main"
+        if branch is not None and branch != tag_branch:
+            raise ValueError(f"tag {tag!r} points to branch {tag_branch!r}, which conflicts with the requested branch")
+        branch, pinned_version = tag_branch, tag_ref["version"]
+    if branch is not None:
+        dataset = checkout_branch(dataset, branch, pinned_version, asof)
 
-    effective_kwargs = {
-        "storage_options": merged_storage_options,
-        # Pin the snapshot the driver resolved, not the caller's request. These
-        # kwargs cross to scan workers, and ``version=None`` there means "open
-        # latest": a compaction landing between planning and execution leaves
-        # workers looking for fragment ids that no longer exist, and an
-        # overwrite silently feeds them different data entirely.
-        "version": dataset.version,
-        "namespace_impl": namespace_impl,
-        "namespace_properties": namespace_properties,
-        "table_id": table_id,
-    }
-    effective_kwargs.update(kwargs or {})
-    # ``asof``/tags are inputs to the version resolution above; carrying them
-    # further is redundant at best. (pylance lets ``version`` win when both are
-    # passed, so this is belt-and-braces.)
-    effective_kwargs.pop("asof", None)
+    worker_options = dict(kwargs)
+    worker_options.pop("session", None)
+    worker_options.pop("commit_lock", None)
+    snapshot = DatasetOpenContext.from_dataset(
+        dataset,
+        uri=resolved_uri,
+        branch=branch,
+        checkout=branch is not None,
+        storage_options=merged_storage_options,
+        namespace_impl=namespace_impl,
+        namespace_properties=namespace_properties,
+        table_id=table_id,
+        managed_versioning=managed_versioning,
+        block_size=worker_options.pop("block_size", None),
+        index_cache_size=worker_options.pop("index_cache_size", None),
+        metadata_cache_size_bytes=worker_options.pop("metadata_cache_size_bytes", None),
+        default_scan_options=worker_options.pop("default_scan_options", None),
+        open_options=worker_options,
+    )
     return LanceDatasetHandle(
         dataset=dataset,
         uri=resolved_uri,
-        open_kwargs=effective_kwargs,
+        open_kwargs={
+            "snapshot": snapshot,
+            "version": snapshot.version,
+            "storage_options": merged_storage_options,
+            "namespace_impl": namespace_impl,
+            "namespace_properties": namespace_properties,
+            "table_id": table_id,
+        },
         managed_versioning=managed_versioning,
         # Preserve the full user-provided defaults (including nearest) for
         # Daft's planning even if keys were stripped before calling Lance.

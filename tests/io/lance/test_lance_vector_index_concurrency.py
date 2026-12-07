@@ -32,12 +32,12 @@ def test_same_name_created_before_live_check_is_preserved(tmp_path: Path, monkey
     original_open = DatasetOpenContext.open_latest
     competing = {}
 
-    def open_after_competing_commit(self):
+    def open_after_competing_commit(self, driver_dataset=None):
         dataset = lance.dataset(uri)
         dataset.create_index("vector", "IVF_FLAT", name="vector_idx", num_partitions=4)
         competing["version"] = dataset.version
         competing["segments"] = _segments(dataset)
-        return original_open(self)
+        return original_open(self, driver_dataset)
 
     monkeypatch.setattr(DatasetOpenContext, "open_latest", open_after_competing_commit)
     with pytest.raises(ValueError, match="changed during the build"):
@@ -83,7 +83,7 @@ def test_replace_true_replaces_concurrently_rebuilt_index(tmp_path: Path, monkey
     original_open = DatasetOpenContext.open_latest
     competing = {}
 
-    def open_after_rebuild(self):
+    def open_after_rebuild(self, driver_dataset=None):
         dataset = lance.dataset(uri)
         dataset.create_index(
             "vector",
@@ -95,7 +95,7 @@ def test_replace_true_replaces_concurrently_rebuilt_index(tmp_path: Path, monkey
         )
         competing["version"] = dataset.version
         competing["segments"] = _segments(dataset)
-        return original_open(self)
+        return original_open(self, driver_dataset)
 
     monkeypatch.setattr(DatasetOpenContext, "open_latest", open_after_rebuild)
     create_vector_index(
@@ -150,7 +150,7 @@ def test_replace_rejects_concurrently_indexed_appended_fragments(
     competing = {}
     queries = [vectors[7], more[7]]
 
-    def open_after_incremental_maintenance(self):
+    def open_after_incremental_maintenance(self, driver_dataset=None):
         lance.write_dataset(
             pa.table({"id": range(240, 280), "vector": pa.FixedSizeListArray.from_arrays(more.ravel(), 8)}),
             uri,
@@ -165,7 +165,7 @@ def test_replace_rejects_concurrently_indexed_appended_fragments(
             dataset.to_table(nearest={"column": "vector", "q": query, "k": 5, "nprobes": 4}).to_pydict()
             for query in queries
         ]
-        return original_open(self)
+        return original_open(self, driver_dataset)
 
     monkeypatch.setattr(DatasetOpenContext, "open_latest", open_after_incremental_maintenance)
     with pytest.raises(ValueError, match="coverage outside the build plan"):
