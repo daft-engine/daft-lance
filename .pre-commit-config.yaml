@@ -1,17 +1,16 @@
 # See https://pre-commit.com for more information
 # See https://pre-commit.com/hooks.html for more hooks
 repos:
-- repo: local
+- repo: https://github.com/pre-commit/mirrors-mypy
+  rev: v1.19.1
   hooks:
   - id: mypy
-    name: mypy
-    # Check against the same dependency versions as the tests, not newer
-    # pylance/Daft releases installed in a separate hook environment.
-    entry: uv run --frozen --group lint mypy
-    language: system
     args: ['--strict', '--ignore-missing-imports']
-    types: [python]
-    files: ^daft_lance/
+    files: daft_lance
+    additional_dependencies:
+      - 'daft>=0.7.0'
+      - 'pylance>=11.0.0'
+      - 'pyarrow-stubs>=20.0.0'
 
 - repo: https://github.com/pre-commit/pre-commit-hooks
   rev: v6.0.0
