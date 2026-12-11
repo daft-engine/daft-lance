@@ -56,10 +56,10 @@ class FragmentHandler:
             fragment = lance_ds.get_fragment(fragment_id)
             if fragment is None:
                 raise ValueError(f"Fragment {fragment_id} not found in dataset")
-            merge_result = fragment.merge_columns(self.transform, self.read_columns, None, self.reader_schema)
             # Newer pylance also annotates an opt-in third cleanup token.
-            # Read the shared fields without requesting that token.
-            fragment_meta, schema = merge_result[0], merge_result[1]
+            fragment_meta, schema, *_ = fragment.merge_columns(
+                self.transform, self.read_columns, None, self.reader_schema
+            )
             results.append({"fragment_meta": daft.pickle.dumps(fragment_meta), "schema": daft.pickle.dumps(schema)})
         return results
 
@@ -315,8 +315,7 @@ class AlignedFragmentMergeColumnsUDF:
             raise ValueError(f"Fragment {frag_id} not found in dataset")
 
         reader = _pa.RecordBatchReader.from_batches(tbl.schema, tbl.to_batches())
-        merge_result = fragment.merge_columns(reader)
-        fragment_meta, schema = merge_result[0], merge_result[1]
+        fragment_meta, schema, *_ = fragment.merge_columns(reader)
 
         return [{"fragment_meta": daft.pickle.dumps(fragment_meta), "schema": daft.pickle.dumps(schema)}]
 
