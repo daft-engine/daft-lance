@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import warnings
 from collections.abc import Iterator
-from typing import Any, cast
+from typing import Any
 
 import lance
 
@@ -92,42 +92,27 @@ def _lance_table_factory_function(
 
     # If fragment_ids is None, let Lance choose fragments via index; omit the fragments parameter.
     if fragment_ids is None:
-        columns = required_columns
-        scanner_options: dict[str, Any] = {}
-        append_fragment_id = nearest is not None and include_fragment_id
         if nearest is not None:
-            scanner_options["disable_scoring_autoprojection"] = True
             # With no Daft projection, expose the full nearest scan schema.
-            if columns is None:
-                columns = ds.schema.names
-                if "_distance" not in columns:
-                    columns.append("_distance")
-            if append_fragment_id:
-                columns = [column for column in columns if column != "fragment_id"]
-                scanner_options["with_row_address"] = True
-            elif not columns:
+            if required_columns is None:
+                required_columns = ds.schema.names
+                if "_distance" not in required_columns:
+                    required_columns.append("_distance")
+            elif not required_columns:
                 # Daft needs a column to preserve row counts for literal-only projections.
-                columns = ["_distance"]
-        keep_row_address = columns is not None and "_rowaddr" in columns
+                required_columns = ["_distance"]
 
         scanner = ds.scanner(
-            columns=columns,
+            columns=required_columns,
             filter=filter,
             limit=limit,
             nearest=nearest,
             blob_handling="blobs_descriptions",
-            **scanner_options,
+            disable_scoring_autoprojection=True if nearest is not None else None,
         )
 
         def _batches() -> Iterator[PyRecordBatch]:
             for rb in scanner.to_batches():
-                if append_fragment_id:
-                    # Lance stores the fragment ID in the high 32 bits of the physical row address.
-                    row_address = cast(pa.UInt64Array, rb.column("_rowaddr"))
-                    fragment_id = pa.compute.shift_right(row_address, pa.scalar(32, type=pa.uint64()))
-                    if not keep_row_address:
-                        rb = rb.drop_columns(["_rowaddr"])
-                    rb = rb.append_column("fragment_id", fragment_id.cast(pa.int64()))
                 yield RecordBatch.from_arrow_record_batches([rb], rb.schema)._recordbatch
 
         return _batches()
@@ -194,10 +179,13 @@ class LanceScanOperator(ScanOperator, SupportsPushdownFilters):
         self._fragment_group_size = fragment_group_size
         self._include_fragment_id = include_fragment_id
         self._nearest = self._nearest_default_option()
+        self._post_scan_columns: set[str] = set()
         self._enable_strict_filter_pushdown = get_context().daft_planning_config.enable_strict_filter_pushdown
         base = self._ds.schema
-        if self._nearest is not None and "_distance" not in base.names:
-            base = base.append(pa.field("_distance", pa.float32()))
+        if self._nearest is not None:
+            self._post_scan_columns.add("_distance")
+            if "_distance" not in base.names:
+                base = base.append(pa.field("_distance", pa.float32()))
         if self._include_fragment_id:
             metadata: dict[bytes | str, bytes | str] | None = (
                 {k: v for k, v in base.metadata.items()} if base.metadata else None
@@ -246,17 +234,14 @@ class LanceScanOperator(ScanOperator, SupportsPushdownFilters):
     def push_filters(self, filters: list[PyExpr]) -> tuple[list[PyExpr], list[PyExpr]]:
         pushed = []
         remaining = []
-        post_scan_columns = set()
-        if self._nearest is not None:
-            post_scan_columns.add("_distance")
-            if self._include_fragment_id:
-                post_scan_columns.add("fragment_id")
 
         for expr in filters:
             try:
                 expression = Expression._from_pyexpr(expr)
                 # Daft applies predicates on generated columns after the nearest scan.
-                if post_scan_columns and not post_scan_columns.isdisjoint(_ColumnVisitor().visit(expression)):
+                if self._post_scan_columns and not self._post_scan_columns.isdisjoint(
+                    _ColumnVisitor().visit(expression)
+                ):
                     remaining.append(expr)
                     continue
                 expression.to_arrow_expr()
