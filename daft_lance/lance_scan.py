@@ -17,6 +17,7 @@ from daft.logical.schema import Schema
 from daft.recordbatch import RecordBatch
 
 from ._metadata import convert_lance_schema
+from .fragment_pruning import pruning_filter
 from .namespace import open_dataset_from_open_kwargs
 from .point_lookup import detect_point_lookup_columns
 from .utils import combine_filters_to_arrow
@@ -382,7 +383,8 @@ class LanceScanOperator(ScanOperator, SupportsPushdownFilters):
         fragment_ids: list[int] = []
         group_rows = 0
         group_bytes = 0
-        for fragment in self._ds.get_fragments(filter=pushed_expr):
+        fragments = self._get_scan_fragments(pushdowns, pushed_expr)
+        for fragment in fragments:
             if pushed_expr is None:
                 rows = fragment.count_rows()
                 if rows == 0:
@@ -403,6 +405,25 @@ class LanceScanOperator(ScanOperator, SupportsPushdownFilters):
             yield _python_factory_func_scan_task(
                 fragment_ids, num_rows=group_rows if pushed_expr is None else None, size_bytes=group_bytes
             )
+
+    def _get_scan_fragments(
+        self, pushdowns: PyPushdowns, pushed_expr: pa.compute.Expression | None
+    ) -> list[lance.LanceFragment]:
+        # In default mode Daft's scan reader still applies pushdowns.filters.
+        # Use a compatible expression only to select fragments on the same snapshot.
+        if (
+            not self._enable_strict_filter_pushdown
+            and pushdowns.filters is not None
+            and pushdowns.aggregation is None
+            and self._open_kwargs.get("version") == self._ds.version
+        ):
+            try:
+                predicate = pruning_filter(pushdowns.filters, self.schema(), self._ds.schema)
+                if predicate is not None:
+                    return self._ds.get_fragments(filter=predicate)
+            except (AttributeError, NotImplementedError, TypeError, ValueError, OSError, pa.ArrowException):
+                logger.debug("Unable to prune fragments for Daft filter", exc_info=True)
+        return self._ds.get_fragments(filter=pushed_expr)
 
     def _combine_filters_to_arrow(self) -> pa.compute.Expression | None:
         return combine_filters_to_arrow(self._pushed_filters)

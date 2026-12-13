@@ -15,12 +15,13 @@ from daft_lance import read_lance
 from daft_lance.lance_scan import LanceScanOperator
 
 
-@pytest.fixture(autouse=True)
-def enable_filter_pushdown() -> Iterator[None]:
-    with planning_config_ctx(enable_strict_filter_pushdown=True):
+@pytest.fixture(params=[False, True])
+def strict_filter_pushdown(request: pytest.FixtureRequest) -> Iterator[None]:
+    with planning_config_ctx(enable_strict_filter_pushdown=request.param):
         yield
 
 
+@pytest.mark.usefixtures("strict_filter_pushdown")
 @pytest.mark.parametrize("group_size", [None, 2])
 def test_zonemap_prunes_tasks_without_dropping_unindexed_rows(
     tmp_path: Path, group_size: int | None, monkeypatch: pytest.MonkeyPatch
@@ -56,7 +57,19 @@ def test_zonemap_prunes_tasks_without_dropping_unindexed_rows(
     assert df.to_pydict()["x"] == []
     assert planned_task_counts and set(planned_task_counts) == {0}
 
+    df = read_lance(uri, version=indexed_version, fragment_group_size=group_size)
+    values_after_limit = df.where(daft.col("x") > 9).select((daft.col("x") * 2).alias("value")).limit(1).to_pydict()
+    assert len(values_after_limit["value"]) == 1
+    assert values_after_limit["value"][0] in range(20, 32, 2)
 
+
+@pytest.fixture
+def enable_strict_filter_pushdown() -> Iterator[None]:
+    with planning_config_ctx(enable_strict_filter_pushdown=True):
+        yield
+
+
+@pytest.mark.usefixtures("enable_strict_filter_pushdown")
 def test_filtered_scan_planning_does_not_count_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from lance.fragment import LanceFragment
 
@@ -71,6 +84,7 @@ def test_filtered_scan_planning_does_not_count_rows(tmp_path: Path, monkeypatch:
     assert sorted(df.to_pydict()["x"]) == [6, 7]
 
 
+@pytest.mark.usefixtures("strict_filter_pushdown")
 def test_zonemap_does_not_discard_unsupported_or_branch(tmp_path: Path) -> None:
     uri = str(tmp_path / "table.lance")
     ds = lance.write_dataset(pa.table({"x": range(8)}), uri, max_rows_per_file=2, max_rows_per_group=2)
@@ -79,6 +93,7 @@ def test_zonemap_does_not_discard_unsupported_or_branch(tmp_path: Path) -> None:
     assert sorted(read_lance(uri).where((x > daft.lit(6)) | ((x + 1) == daft.lit(1))).to_pydict()["x"]) == [0, 7]
 
 
+@pytest.mark.usefixtures("strict_filter_pushdown")
 @pytest.mark.skipif(
     os.environ.get("DAFT_RUNNER") == "ray" and os.environ.get("LANCE_ENABLE_UNSTABLE_DATA_OVERLAY_FILES") != "1",
     reason="Lance overlay reads must be enabled in the Ray worker environment before startup",

@@ -24,9 +24,10 @@ transform and a `where` predicate can skip fragments that Lance rules out using
 ZoneMap or BloomFilter metadata. Workers apply the predicate to the remaining
 fragments, including any fragments the index does not cover.
 
-For reads, fragment pruning uses predicates Daft pushes into Lance. To enable
-strict filter pushdown when planning a read, use
-`daft.context.planning_config_ctx(enable_strict_filter_pushdown=True)`.
+By default, reads can prune fragments for compatible integer and string
+comparisons, and Daft applies the row filter. With
+`daft.context.planning_config_ctx(enable_strict_filter_pushdown=True)`, Lance
+also applies the predicates Daft pushes into the scan.
 
 For conditional overwrite, a table with only a BTREE index can schedule more
 delete tasks than before. The driver now uses fragment metadata and no longer
