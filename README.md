@@ -21,6 +21,7 @@ set. Use `nearest.distance_range` to restrict the search before its Top-K
 cutoff, and sort explicitly when the output needs to be ordered.
 
 ```python
+from daft import col
 from daft_lance import read_lance
 
 df = read_lance(
@@ -32,17 +33,26 @@ df = read_lance(
             "k": 10,
             "metric": "l2",
             "distance_range": (None, 0.5),
-        }
+        },
+        "filter": "category = 'news'",
+        "prefilter": True,
     },
 )
 result = df.select("id", "_distance").sort("_distance")
+closer_matches = result.where(col("_distance") < 0.25)
 ```
 
-The example includes distances strictly below `0.5`. The lower bound is
+With `prefilter=True`, Lance searches only rows where `category = 'news'`
+and returns up to 10 matches with distances strictly below `0.5`. Daft then
+filters those matches to distances below `0.25` for `closer_matches`.
+Putting the scalar filter in `default_scan_options` avoids a
+[Daft pushdown limitation](https://github.com/Eventual-Inc/Daft/issues/7753)
+when a single `where` combines scalar and `_distance` predicates with AND.
+
+For `distance_range`, the lower bound is
 inclusive, the upper bound is exclusive, and `None` leaves a side unbounded.
 For an inclusive cutoff of `0.5`, pass the next representable Float32 as the
 upper bound, for example `np.nextafter(np.float32(0.5), np.float32(np.inf)).item()`.
-A Daft filter on `_distance` runs on the matches returned by the nearest scan.
 
 Smaller distances rank first. L2 reports squared Euclidean distance, cosine
 reports one minus cosine similarity, dot reports one minus the dot product, and
