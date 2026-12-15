@@ -9,6 +9,7 @@ import pytest
 
 import daft
 from daft import col
+from daft_lance import merge_columns_df
 from daft_lance.lance_scan import LanceDBScanOperator
 
 
@@ -335,3 +336,60 @@ def test_nearest_with_prefilter_false(tmp_path_factory) -> None:
     # then applies the filter, which can yield fewer than K results (or empty).
     assert result["id"] == []
     assert result["group"] == []
+
+
+@pytest.mark.parametrize("with_row_address", [False, True])
+@pytest.mark.parametrize(("distance_range", "expected"), [((0.0, 2.0), [1, 1]), ((3.0, 4.0), [])])
+def test_nearest_fragment_constant_projection(
+    tmp_path_factory: pytest.TempPathFactory,
+    with_row_address: bool,
+    distance_range: tuple[float, float],
+    expected: list[int],
+) -> None:
+    dataset_path = build_single_fragment_dataset(tmp_path_factory)
+    nearest = {"column": "vector", "q": [1.0, 0.0], "k": 2, "distance_range": distance_range}
+    df = daft.read_lance(
+        dataset_path,
+        include_fragment_id=True,
+        default_scan_options={"nearest": nearest, "with_row_address": with_row_address},
+    )
+
+    assert df.select(daft.lit(1).alias("one")).to_pydict() == {"one": expected}
+
+
+def test_nearest_with_fragment_id(tmp_path_factory) -> None:
+    dataset_path = build_multi_fragment_dataset(tmp_path_factory)
+    nearest = {"column": "vector", "q": [0.0, 0.0], "k": 3}
+    df = daft.read_lance(dataset_path, include_fragment_id=True, default_scan_options={"nearest": nearest})
+
+    result = df.select("id", "fragment_id").sort("id").to_pydict()
+    assert result["id"] == [0, 2, 3]
+    assert result["fragment_id"] == [0, 1, 1]
+    assert df.select("fragment_id").sort("fragment_id").to_pydict() == {"fragment_id": [0, 1, 1]}
+
+
+def test_nearest_filter_fragment_id_after_search(tmp_path_factory) -> None:
+    dataset_path = build_multi_fragment_dataset(tmp_path_factory)
+    nearest = {"column": "vector", "q": [0.0, 0.0], "k": 3}
+    with daft.planning_config_ctx(enable_strict_filter_pushdown=True):
+        df = daft.read_lance(dataset_path, include_fragment_id=True, default_scan_options={"nearest": nearest})
+        result = df.where(col("fragment_id") == 0).select("id").to_pydict()
+
+    assert result == {"id": [0]}
+
+
+def test_nearest_merge_matches_by_row_address(tmp_path_factory) -> None:
+    dataset_path = build_multi_fragment_dataset(tmp_path_factory)
+    nearest = {"column": "vector", "q": [0.0, 0.0], "k": 3}
+    df = daft.read_lance(
+        dataset_path,
+        include_fragment_id=True,
+        default_scan_options={"nearest": nearest, "with_row_address": True},
+    )
+    matches = df.select("fragment_id", "_rowaddr", col("id").alias("matched_id"))
+    assert matches.count_rows() == 3
+    merge_columns_df(matches, dataset_path)
+
+    table = lance.dataset(dataset_path).to_table(columns=["id", "matched_id"]).sort_by("id")
+    result = table["matched_id"].to_pylist()
+    assert result == [0, None, 2, 3]

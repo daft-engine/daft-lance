@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import warnings
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, cast
 
 import lance
 
@@ -90,6 +90,11 @@ def _lance_table_factory_function(
                     yield RecordBatch.from_arrow_record_batches([rb], rb.schema)._recordbatch
                 rows_yielded += len(rb)
 
+    append_fragment_id = nearest is not None and include_fragment_id
+    keep_row_address = required_columns is not None and "_rowaddr" in required_columns
+    if append_fragment_id and required_columns is not None:
+        required_columns = [c for c in required_columns if c != "fragment_id"]
+
     # If fragment_ids is None, let Lance choose fragments via index; omit the fragments parameter.
     if fragment_ids is None:
         if nearest is not None:
@@ -107,12 +112,20 @@ def _lance_table_factory_function(
             filter=filter,
             limit=limit,
             nearest=nearest,
+            with_row_address=True if append_fragment_id else None,
             blob_handling="blobs_descriptions",
             disable_scoring_autoprojection=True if nearest is not None else None,
         )
 
         def _batches() -> Iterator[PyRecordBatch]:
             for rb in scanner.to_batches():
+                if append_fragment_id:
+                    # Lance stores the fragment ID in the high 32 bits of the physical row address.
+                    row_address = cast(pa.UInt64Array, rb.column("_rowaddr"))
+                    fragment_id = pa.compute.shift_right(row_address, pa.scalar(32, type=pa.uint64()))
+                    if not keep_row_address:
+                        rb = rb.drop_columns(["_rowaddr"])
+                    rb = rb.append_column("fragment_id", fragment_id.cast(pa.int64()))
                 yield RecordBatch.from_arrow_record_batches([rb], rb.schema)._recordbatch
 
         return _batches()
@@ -187,6 +200,8 @@ class LanceScanOperator(ScanOperator, SupportsPushdownFilters):
             if "_distance" not in base.names:
                 base = base.append(pa.field("_distance", pa.float32()))
         if self._include_fragment_id:
+            if self._nearest is not None:
+                self._post_scan_columns.add("fragment_id")
             metadata: dict[bytes | str, bytes | str] | None = (
                 {k: v for k, v in base.metadata.items()} if base.metadata else None
             )
