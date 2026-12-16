@@ -14,6 +14,50 @@ pip install 'daft[lance]'
 
 ## Usage
 
+### Vector Search
+
+`read_lance` exposes Lance's `_distance` column as Float32 when `nearest` is
+set. Use `nearest.distance_range` to restrict the search before its Top-K
+cutoff, and sort explicitly when the output needs to be ordered.
+
+```python
+from daft import col
+from daft_lance import read_lance
+
+df = read_lance(
+    "data.lance",
+    default_scan_options={
+        "nearest": {
+            "column": "embedding",
+            "q": [0.0, 1.0],
+            "k": 10,
+            "metric": "l2",
+            "distance_range": (None, 0.5),
+        },
+        "filter": "category = 'news'",
+        "prefilter": True,
+    },
+)
+result = df.select("id", "_distance").sort("_distance")
+closer_matches = result.where(col("_distance") < 0.25)
+```
+
+With `prefilter=True`, Lance searches only rows where `category = 'news'`
+and returns up to 10 matches with distances strictly below `0.5`. Daft then
+filters those matches to distances below `0.25` for `closer_matches`.
+Putting the scalar filter in `default_scan_options` avoids a
+[Daft pushdown limitation](https://github.com/Eventual-Inc/Daft/issues/7753)
+when a single `where` combines scalar and `_distance` predicates with AND.
+
+For `distance_range`, the lower bound is
+inclusive, the upper bound is exclusive, and `None` leaves a side unbounded.
+For an inclusive cutoff of `0.5`, pass the next representable Float32 as the
+upper bound, for example `np.nextafter(np.float32(0.5), np.float32(np.inf)).item()`.
+
+Smaller distances rank first. L2 reports squared Euclidean distance, cosine
+reports one minus cosine similarity, dot reports one minus the dot product, and
+Hamming counts differing bits. Thresholds use the chosen metric's units.
+
 ### Compaction
 
 ```python
@@ -45,6 +89,23 @@ name: the segment commit retires the old overlapped segments in the same
 transaction as the new ones (the index type may change on a full rebuild;
 the column may not — drop the index or use a different name for that).
 `replace=False` rejects an existing name.
+
+Scalar and vector index builds partition the selected fragments by ascending
+fragment ID (dataset order) into `ceil(fragment_count / fragment_group_size)` non-empty segments
+(`fragment_group_size` defaults to 10). Within this fixed segment count,
+contiguous groups minimize the largest group's row count; the parameter is
+not a hard limit on fragments per group. If the initial partition has fewer
+segments, the heaviest splittable segment is repeatedly split near half its
+rows to avoid leaving a tail of single-fragment segments. To align boundaries
+across multiple indexes, build from the same dataset state with the same
+selected fragments and grouping parameters. Too many segments can increase
+index loading and query overhead, so avoid setting `fragment_group_size`
+too small.
+This preserves opportunities to compact adjacent small fragments within a
+segment, although compaction still cannot cross different index-coverage
+boundaries. Partial scalar builds may leave gaps between selected fragments.
+Existing indexes with interleaved coverage need a full rebuild with
+`replace=True` to adopt the new layout.
 
 #### Partial Builds and Incremental Backfill
 
@@ -445,6 +506,34 @@ Native namespace support in `daft.read_lance` / `DataFrame.write_lance` is track
 [Eventual-Inc/Daft#7282](https://github.com/Eventual-Inc/Daft/issues/7282); until that lands,
 use the `daft_lance` entry points shown above for namespace-addressed tables.
 
+## Environment Variables
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `DAFT_LANCE_NAMESPACE_CACHE_SIZE` | `16` | Namespace client cache size, read at import time. |
+| `DAFT_LANCE_SESSION_SHARING` | `true` | Share a process-local Lance Session for default opens and fragment writes. Set to `false` to restore Lance's per-open behavior. |
+| `DAFT_LANCE_METADATA_CACHE_SIZE_BYTES` | Lance default | Metadata capacity of the default shared Session, in bytes. |
+| `DAFT_LANCE_INDEX_CACHE_SIZE_BYTES` | Lance default | Index capacity of the default shared Session, in bytes. |
+
+### Shared Lance caches
+
+Daft-Lance shares one Lance Session per process by default. To compare behavior
+or troubleshoot, set `DAFT_LANCE_SESSION_SHARING=false`; set it to `true` (the
+default) to enable sharing.
+
+`DAFT_LANCE_METADATA_CACHE_SIZE_BYTES` and
+`DAFT_LANCE_INDEX_CACHE_SIZE_BYTES` set the corresponding cache capacities for
+the shared Session. Values must be nonnegative integers. Set them in both the
+driver and worker environments before the first dataset open. Each process has
+its own cache budget, shared across tables.
+
+These environment settings apply to default opens. Passing an explicit Lance
+Session or cache-size argument to an open uses that configuration independently.
+
+Use separate Sessions or processes if the same URI can refer to different data
+through different endpoints. Lance controls cache admission and eviction; reuse
+depends on the table's manifest format and available cache capacity.
+
 ## Migration
 
 The migration only requires replacing `daft.io.lance` with `daft_lance`.
@@ -503,6 +592,11 @@ data = df.select("blob_column").to_pydict()["blob_column"][0]  # bytes
 `read_blobs` reads blobs in batches of `batch_size` rows (default 16) and holds a
 whole batch in memory. Filter rows before calling it, and raise `batch_size` only
 when blobs are small.
+For namespace datasets on distributed runners, pass the originating handle's
+`worker_open_context()` as `open_context` to preserve namespace credential refresh
+when the worker reopens the pinned dataset. Without it, `read_blobs` keeps the
+original Dataset closure behavior, including Lance's namespace-client serialization
+limitations.
 
 For large blobs where you only need part of each one on the native runner, use
 `take_blobs` and call `.read()` (or seek and read a range) on each handle:
