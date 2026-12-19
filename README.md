@@ -33,6 +33,50 @@ For conditional overwrite, a table with only a BTREE index can schedule more
 delete tasks than before. The driver now uses fragment metadata and no longer
 scans matching row addresses to plan those tasks.
 
+### Vector Search
+
+`read_lance` exposes Lance's `_distance` column as Float32 when `nearest` is
+set. Use `nearest.distance_range` to restrict the search before its Top-K
+cutoff, and sort explicitly when the output needs to be ordered.
+
+```python
+from daft import col
+from daft_lance import read_lance
+
+df = read_lance(
+    "data.lance",
+    default_scan_options={
+        "nearest": {
+            "column": "embedding",
+            "q": [0.0, 1.0],
+            "k": 10,
+            "metric": "l2",
+            "distance_range": (None, 0.5),
+        },
+        "filter": "category = 'news'",
+        "prefilter": True,
+    },
+)
+result = df.select("id", "_distance").sort("_distance")
+closer_matches = result.where(col("_distance") < 0.25)
+```
+
+With `prefilter=True`, Lance searches only rows where `category = 'news'`
+and returns up to 10 matches with distances strictly below `0.5`. Daft then
+filters those matches to distances below `0.25` for `closer_matches`.
+Putting the scalar filter in `default_scan_options` avoids a
+[Daft pushdown limitation](https://github.com/Eventual-Inc/Daft/issues/7753)
+when a single `where` combines scalar and `_distance` predicates with AND.
+
+For `distance_range`, the lower bound is
+inclusive, the upper bound is exclusive, and `None` leaves a side unbounded.
+For an inclusive cutoff of `0.5`, pass the next representable Float32 as the
+upper bound, for example `np.nextafter(np.float32(0.5), np.float32(np.inf)).item()`.
+
+Smaller distances rank first. L2 reports squared Euclidean distance, cosine
+reports one minus cosine similarity, dot reports one minus the dot product, and
+Hamming counts differing bits. Thresholds use the chosen metric's units.
+
 ### Compaction
 
 ```python
