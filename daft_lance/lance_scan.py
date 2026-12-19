@@ -18,6 +18,7 @@ from daft.logical.schema import Schema
 from daft.recordbatch import RecordBatch
 
 from ._metadata import convert_lance_schema
+from .fragment_pruning import pruning_filter
 from .namespace import open_dataset_from_open_kwargs
 from .point_lookup import detect_point_lookup_columns
 from .utils import combine_filters_to_arrow
@@ -370,13 +371,11 @@ class LanceScanOperator(ScanOperator, SupportsPushdownFilters):
         self, pushdowns: PyPushdowns, required_columns: list[str] | None, nearest_option: dict[str, Any] | None = None
     ) -> Iterator[ScanTask]:
         """Create regular scan tasks without count pushdown."""
-        fragments = self._ds.get_fragments()
         pushed_expr = self._combine_filters_to_arrow()
 
         def _python_factory_func_scan_task(
             fragment_ids: list[int] | None = None,
             *,
-            num_rows: int | None = None,
             size_bytes: int | None = None,
         ) -> ScanTask:
             return ScanTask.python_factory_func_scan_task(
@@ -393,7 +392,7 @@ class LanceScanOperator(ScanOperator, SupportsPushdownFilters):
                     nearest_option,
                 ),
                 schema=self.schema()._schema,
-                num_rows=num_rows,
+                num_rows=None,
                 size_bytes=size_bytes,
                 pushdowns=pushdowns,
                 stats=None,
@@ -402,50 +401,41 @@ class LanceScanOperator(ScanOperator, SupportsPushdownFilters):
 
         # Use index-driven scan for point lookups with BTREE indices or nearest search.
         if self._should_use_index_for_point_lookup() or nearest_option is not None:
-            yield _python_factory_func_scan_task(fragment_ids=None, num_rows=None, size_bytes=None)
+            yield _python_factory_func_scan_task()
             return
 
-        if self._fragment_group_size is None or self._fragment_group_size <= 1:
-            # default behavior: one fragment per task
-            for fragment in fragments:
-                num_rows = fragment.count_rows(pushed_expr)
-                if num_rows == 0:
-                    continue
+        group_size = max(1, self._fragment_group_size or 1)
+        fragment_ids: list[int] = []
+        group_bytes = 0
+        for fragment in self._get_scan_fragments(pushdowns, pushed_expr):
+            fragment_ids.append(fragment.fragment_id)
+            group_bytes += self._estimate_size_bytes(fragment)
+            if len(fragment_ids) == group_size:
+                yield _python_factory_func_scan_task(fragment_ids, size_bytes=group_bytes)
+                fragment_ids = []
+                group_bytes = 0
 
-                yield _python_factory_func_scan_task(
-                    [fragment.fragment_id],
-                    num_rows=num_rows,
-                    size_bytes=self._estimate_size_bytes(fragment),
-                )
-        else:
-            # Group fragments
-            fragment_groups = []
-            current_group = []
+        if fragment_ids:
+            yield _python_factory_func_scan_task(fragment_ids, size_bytes=group_bytes)
 
-            group_num_rows = 0
-            group_size_bytes = 0
-            for fragment in fragments:
-                num_rows = fragment.count_rows(pushed_expr)
-                if num_rows == 0:
-                    continue
-
-                current_group.append(fragment)
-                group_num_rows += num_rows
-                group_size_bytes += self._estimate_size_bytes(fragment)
-                if len(current_group) >= self._fragment_group_size:
-                    fragment_groups.append((current_group, group_num_rows, group_size_bytes))
-                    current_group = []
-                    group_num_rows = 0
-                    group_size_bytes = 0
-
-            # Add the last group if it has any fragments
-            if current_group:
-                fragment_groups.append((current_group, group_num_rows, group_size_bytes))
-
-            # Create scan tasks for each fragment group
-            for fragment_group, num_rows, size_bytes in fragment_groups:
-                fragment_ids = [fragment.fragment_id for fragment in fragment_group]
-                yield _python_factory_func_scan_task(fragment_ids, num_rows=num_rows, size_bytes=size_bytes)
+    def _get_scan_fragments(
+        self, pushdowns: PyPushdowns, pushed_expr: pa.compute.Expression | None
+    ) -> list[lance.LanceFragment]:
+        # In default mode Daft's scan reader still applies pushdowns.filters.
+        # Use a compatible expression only to select fragments on the same snapshot.
+        if (
+            not self._enable_strict_filter_pushdown
+            and pushdowns.filters is not None
+            and pushdowns.aggregation is None
+            and self._open_kwargs.get("version") == self._ds.version
+        ):
+            try:
+                predicate = pruning_filter(pushdowns.filters, self.schema(), self._ds.schema)
+                if predicate is not None:
+                    return self._ds.get_fragments(filter=predicate)
+            except (AttributeError, NotImplementedError, TypeError, ValueError, OSError, pa.ArrowException):
+                logger.debug("Unable to prune fragments for Daft filter", exc_info=True)
+        return self._ds.get_fragments(filter=pushed_expr)
 
     def _combine_filters_to_arrow(self) -> pa.compute.Expression | None:
         return combine_filters_to_arrow(self._pushed_filters)

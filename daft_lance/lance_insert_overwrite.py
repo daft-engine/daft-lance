@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-import logging
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import lance
-import pyarrow as pa
-import pyarrow.compute as pc
 
 import daft.pickle
 from daft import from_pylist
@@ -14,12 +11,12 @@ from daft.runners import get_or_create_runner
 from daft.udf import cls as daft_cls
 from daft.udf import method
 
+from .fragment_pruning import candidate_fragment_ids
+
 if TYPE_CHECKING:
     from lance.fragment import FragmentMetadata
 
     from daft_lance.namespace import DatasetOpenContext
-
-logger = logging.getLogger(__name__)
 
 _FRAGMENT_DELETE_RETURN_DTYPE = DataType.struct(
     {
@@ -28,14 +25,6 @@ _FRAGMENT_DELETE_RETURN_DTYPE = DataType.struct(
         "removed": DataType.bool(),
     }
 )
-
-# Pinned to the plan node Lance emits when a scalar index answers the filter. A
-# rename would silently cost us fragment pruning, so
-# test_pruning_uses_a_scalar_index_when_one_covers_the_predicate asserts on it.
-_SCALAR_INDEX_PLAN_MARKER = "ScalarIndexQuery"
-
-# A Lance row address packs the fragment id into its high 32 bits.
-_FRAGMENT_ID_SHIFT = pa.scalar(32, type=pa.uint64())
 
 # Each partition builds its own handler and reopens the pinned snapshot once, so
 # this bounds the manifest reads a wide table pays for the extra parallelism.
@@ -91,27 +80,6 @@ class FragmentDeleteHandler:
         return results
 
 
-def _candidate_fragment_ids(dataset: lance.LanceDataset, predicate: str) -> set[int] | None:
-    """Fragment ids that hold rows matching ``predicate``, or None when unknown.
-
-    Only worth doing when a scalar index can answer the filter: then this is an
-    index lookup that skips most fragments. Without an index the scan costs the
-    same full pass the delete step already pays, so we return None and let the
-    delete visit every fragment rather than paying for both.
-    """
-    scanner = dataset.scanner(columns=[], filter=predicate, with_row_address=True)
-    if _SCALAR_INDEX_PLAN_MARKER not in scanner.explain_plan(True):
-        return None
-
-    fragment_ids: set[int] = set()
-    # Streamed, not to_table(): one overwritten partition can be hundreds of
-    # millions of row addresses, and we only need the ids they live in.
-    for batch in scanner.to_batches():
-        batch_ids = pc.unique(pc.shift_right(batch.column("_rowaddr"), _FRAGMENT_ID_SHIFT))
-        fragment_ids.update(cast("list[int]", batch_ids.to_pylist()))
-    return fragment_ids
-
-
 def _delete_matching_rows(
     open_context: DatasetOpenContext,
     predicate: str,
@@ -157,13 +125,7 @@ def apply_insert_overwrite(
     matching rows and no new data), in which case no version is created.
     """
     pinned = open_context.open_pinned()
-    candidates = _candidate_fragment_ids(pinned, predicate)
-    if candidates is None:
-        fragment_ids = [fragment.fragment_id for fragment in pinned.get_fragments()]
-        logger.info("No scalar index covers %r; running delete over all %d fragments", predicate, len(fragment_ids))
-    else:
-        fragment_ids = sorted(candidates)
-        logger.info("Scalar index pruned delete for %r down to %d fragments", predicate, len(fragment_ids))
+    fragment_ids = candidate_fragment_ids(pinned, predicate)
 
     updated_fragments, removed_fragment_ids = _delete_matching_rows(open_context, predicate, fragment_ids)
 

@@ -138,11 +138,17 @@ def test_lance_write_blob(lance_dataset_path):
             assert f.read() == expected
 
 
-def test_lance_write_legacy_blob_rejected_by_default_storage_version(lance_dataset_path):
-    df = daft.from_pydict({"blob": [b"foo"]})
+def test_lance_write_default_storage_version_upgrades_legacy_blob(lance_dataset_path):
+    import lance
 
-    with pytest.raises(Exception, match="Legacy blob columns"):
-        df.write_lance(lance_dataset_path, schema=daft.schema.Schema.from_pyarrow_schema(LEGACY_BLOB_SCHEMA))
+    df = daft.from_pydict({"blob": [b"foo"]})
+    df.write_lance(lance_dataset_path, schema=daft.schema.Schema.from_pyarrow_schema(LEGACY_BLOB_SCHEMA))
+
+    ds = lance.dataset(lance_dataset_path)
+    assert ds.schema.field("blob").type.extension_name == "lance.blob.v2"
+    row_ids = ds.to_table(columns=[], with_row_id=True).column("_rowid").to_pylist()
+    with ds.take_blobs("blob", row_ids)[0] as blob:
+        assert blob.read() == b"foo"
 
 
 def test_lance_append_legacy_blob_inherits_storage_version(lance_dataset_path):

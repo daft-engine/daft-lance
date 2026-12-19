@@ -22,6 +22,12 @@ data_simple = {
 }
 
 
+def _mem_wal_directory(dataset_path: str) -> str:
+    details = lance.dataset(dataset_path).mem_wal_index_details()
+    assert details is not None
+    return os.path.join(dataset_path, f"_{details['dir_id']}_mem_wal")
+
+
 class TestMemWalSinkConstruction:
     def test_defaults(self, lance_dataset_path):
         schema = pa.schema([("id", pa.int64()), ("value", pa.float64())])
@@ -53,7 +59,7 @@ class TestMemWalCreatePath:
         df = daft.from_pydict(data_simple)
         df.write_lance(lance_dataset_path, mode="create", use_mem_wal=True)
 
-        mem_wal_dir = os.path.join(lance_dataset_path, "_mem_wal")
+        mem_wal_dir = _mem_wal_directory(lance_dataset_path)
         assert os.path.isdir(mem_wal_dir)
 
     def test_create_dataset_exists_after_write(self, lance_dataset_path):
@@ -131,7 +137,7 @@ class TestMemWalDeterministicSharding:
             compact_after_write=False,
         )
 
-        mem_wal_dir = os.path.join(lance_dataset_path, "_mem_wal")
+        mem_wal_dir = _mem_wal_directory(lance_dataset_path)
         assert os.path.isdir(mem_wal_dir)
         shard_dirs = [d for d in os.listdir(mem_wal_dir) if os.path.isdir(os.path.join(mem_wal_dir, d))]
         assert len(shard_dirs) >= 1
@@ -304,8 +310,7 @@ class TestMemWalCowFallback:
         loaded = ds.to_table().to_pydict()
         assert sorted(loaded["id"]) == [1, 2, 3]
 
-        mem_wal_dir = os.path.join(lance_dataset_path, "_mem_wal")
-        assert not os.path.exists(mem_wal_dir)
+        assert ds.mem_wal_index_details() is None
 
     def test_default_is_cow(self, lance_dataset_path):
         df = daft.from_pydict(data_simple)
