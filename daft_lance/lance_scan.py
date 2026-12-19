@@ -350,7 +350,6 @@ class LanceScanOperator(ScanOperator, SupportsPushdownFilters):
         def _python_factory_func_scan_task(
             fragment_ids: list[int] | None = None,
             *,
-            num_rows: int | None = None,
             size_bytes: int | None = None,
         ) -> ScanTask:
             return ScanTask.python_factory_func_scan_task(
@@ -367,7 +366,7 @@ class LanceScanOperator(ScanOperator, SupportsPushdownFilters):
                     nearest_option,
                 ),
                 schema=self.schema()._schema,
-                num_rows=num_rows,
+                num_rows=None,
                 size_bytes=size_bytes,
                 pushdowns=pushdowns,
                 stats=None,
@@ -376,35 +375,22 @@ class LanceScanOperator(ScanOperator, SupportsPushdownFilters):
 
         # Use index-driven scan for point lookups with BTREE indices or nearest search.
         if self._should_use_index_for_point_lookup() or nearest_option is not None:
-            yield _python_factory_func_scan_task(fragment_ids=None, num_rows=None, size_bytes=None)
+            yield _python_factory_func_scan_task()
             return
 
         group_size = max(1, self._fragment_group_size or 1)
         fragment_ids: list[int] = []
-        group_rows = 0
         group_bytes = 0
-        fragments = self._get_scan_fragments(pushdowns, pushed_expr)
-        for fragment in fragments:
-            if pushed_expr is None:
-                rows = fragment.count_rows()
-                if rows == 0:
-                    continue
-                group_rows += rows
-
+        for fragment in self._get_scan_fragments(pushdowns, pushed_expr):
             fragment_ids.append(fragment.fragment_id)
             group_bytes += self._estimate_size_bytes(fragment)
             if len(fragment_ids) == group_size:
-                yield _python_factory_func_scan_task(
-                    fragment_ids, num_rows=group_rows if pushed_expr is None else None, size_bytes=group_bytes
-                )
+                yield _python_factory_func_scan_task(fragment_ids, size_bytes=group_bytes)
                 fragment_ids = []
-                group_rows = 0
                 group_bytes = 0
 
         if fragment_ids:
-            yield _python_factory_func_scan_task(
-                fragment_ids, num_rows=group_rows if pushed_expr is None else None, size_bytes=group_bytes
-            )
+            yield _python_factory_func_scan_task(fragment_ids, size_bytes=group_bytes)
 
     def _get_scan_fragments(
         self, pushdowns: PyPushdowns, pushed_expr: pa.compute.Expression | None

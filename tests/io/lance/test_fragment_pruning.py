@@ -63,25 +63,24 @@ def test_zonemap_prunes_tasks_without_dropping_unindexed_rows(
     assert values_after_limit["value"][0] in range(20, 32, 2)
 
 
-@pytest.fixture
-def enable_strict_filter_pushdown() -> Iterator[None]:
-    with planning_config_ctx(enable_strict_filter_pushdown=True):
-        yield
-
-
-@pytest.mark.usefixtures("enable_strict_filter_pushdown")
-def test_filtered_scan_planning_does_not_count_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.usefixtures("strict_filter_pushdown")
+@pytest.mark.parametrize("filtered", [False, True])
+def test_regular_scan_planning_does_not_count_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filtered: bool
+) -> None:
     from lance.fragment import LanceFragment
 
     uri = str(tmp_path / "table.lance")
     lance.write_dataset(pa.table({"x": range(8)}), uri, max_rows_per_file=2, max_rows_per_group=2)
 
     def reject_count(fragment: LanceFragment, filter: object = None) -> int:
-        raise AssertionError("filtered scan planning should not count fragment rows")
+        raise AssertionError("regular scan planning should not count fragment rows")
 
     monkeypatch.setattr(LanceFragment, "count_rows", reject_count)
-    df = read_lance(uri).where(daft.col("x") > daft.lit(5))
-    assert sorted(df.to_pydict()["x"]) == [6, 7]
+    df = read_lance(uri, fragment_group_size=3)
+    if filtered:
+        df = df.where(daft.col("x") > daft.lit(5))
+    assert sorted(df.to_pydict()["x"]) == ([6, 7] if filtered else list(range(8)))
 
 
 @pytest.mark.usefixtures("strict_filter_pushdown")
