@@ -12,6 +12,7 @@ import pytest
 import daft_lance
 import daft_lance.lance_delta as lance_delta
 from daft.daft import PyRecordBatch
+from daft.runners import get_or_create_runner
 from daft_lance import read_lance_changes
 from daft_lance._metadata import convert_lance_schema
 from daft_lance.lance_delta import ChangeMode
@@ -272,8 +273,10 @@ def test_factory_runs_when_the_dataframe_executes(versioned_uri: str, monkeypatc
 
     frame = read_lance_changes(versioned_uri, begin_version=1, end_version=2)
     assert calls == []
-    frame.collect()
-    assert len(calls) == 1
+    assert sorted(frame.to_arrow()["id"].to_pylist()) == [4, 5]
+    # The spy only sees calls in the driver. Ray imports the factory in a worker.
+    expected_driver_calls = 0 if get_or_create_runner().name == "ray" else 1
+    assert len(calls) == expected_driver_calls
 
 
 class _RecordingReader:
