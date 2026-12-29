@@ -188,6 +188,41 @@ def test_lance_write_string(lance_dataset_path):
     assert df_loaded.to_pydict() == data
 
 
+def test_lance_overwrite_replaces_string_schema(lance_dataset_path):
+    import lance
+
+    # An existing table with plain string columns, as other engines write them.
+    # File format 2.2 stores a page of equal values with the constant layout, which
+    # cannot be read back when its data files and the manifest disagree on the type.
+    schema = pa.schema([pa.field("name", pa.string()), pa.field("id", pa.int64())])
+    lance.write_dataset(
+        pa.table({"name": ["a"], "id": [1]}, schema=schema), lance_dataset_path, data_storage_version="2.2"
+    )
+
+    data = {"name": ["same"] * 10, "id": list(range(10))}
+    daft.from_pydict(data).write_lance(lance_dataset_path, mode="overwrite")
+
+    ds = lance.dataset(lance_dataset_path)
+    assert ds.data_storage_version == "2.2"
+    assert ds.schema.field("name").type == pa.large_string()
+    assert ds.to_table().to_pydict() == data
+
+
+def test_lance_append_keeps_string_schema(lance_dataset_path):
+    import lance
+
+    schema = pa.schema([pa.field("name", pa.string()), pa.field("id", pa.int64())])
+    lance.write_dataset(
+        pa.table({"name": ["a"], "id": [1]}, schema=schema), lance_dataset_path, data_storage_version="2.2"
+    )
+
+    daft.from_pydict({"name": ["same"] * 10, "id": list(range(10))}).write_lance(lance_dataset_path, mode="append")
+
+    ds = lance.dataset(lance_dataset_path)
+    assert ds.schema.field("name").type == pa.string()
+    assert ds.to_table().column("name").to_pylist() == ["a"] + ["same"] * 10
+
+
 def test_lance_write_incompatible_schema(lance_dataset_path):
     import lance
 

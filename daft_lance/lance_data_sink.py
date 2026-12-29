@@ -419,10 +419,13 @@ class LanceDataSink(DataSink[list[FragmentMetadata]]):
         return state
 
     def _prepare_arrow_table(self, input_table: pa.Table) -> pa.Table:
-        target_schema = self._table_schema if self._table_schema is not None else self._pyarrow_schema
-        target_schema = self._blob.cast_target_schema(target_schema)
-        if self._table_schema is not None:
-            return input_table.cast(target_schema)
+        # Only an append keeps the existing table's schema. create and overwrite
+        # commit self._effective_pyarrow_schema, so their fragments must be written
+        # with the same types: Lance does not check this at commit, and a mismatch
+        # such as string vs large_string leaves the table unreadable.
+        if self._write_mode == "append" and self._table_schema is not None:
+            return input_table.cast(self._blob.cast_target_schema(self._table_schema))
+        target_schema = self._blob.cast_target_schema(self._pyarrow_schema)
         if not pa.Schema.equals(target_schema, input_table.schema):
             return input_table.cast(target_schema)
         return pa.Table.from_batches(input_table.to_batches(), target_schema)
